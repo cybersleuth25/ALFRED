@@ -67,7 +67,7 @@ _TOOL_SIGNAL_WORDS = frozenset([
     # Facial OSINT & Reverse Face Search
     'face', 'facesearch', 'pimeyes', 'faceseek', 'chehra',
     # System Hardware
-    'battery', 'brightness', 'wifi', 'bluetooth', 'lock', 'sleep', 'shutdown', 'screenshot',
+    'battery', 'brightness', 'wifi', 'bluetooth', 'lock', 'sleep', 'shutdown', 'shut down', 'screenshot',
     # Browser
     'tab', 'tabs', 'browser',
     # Web Fetch
@@ -81,6 +81,13 @@ _TOOL_SIGNAL_WORDS = frozenset([
     # Scholar & Library
     'library', 'scholar', 'textbook', 'pdf', 'papers', 'research paper', 'study notes',
 ])
+
+
+
+def _has_keyword(keyword: str, lower: str) -> bool:
+    """Whole-word (plural allowed) match, so 'photo' isn't 'hot' and 'train' isn't 'rain'."""
+    return re.search(rf'\b{re.escape(keyword)}(?:s|es)?\b', lower) is not None
+
 
 # Wire up the recall_memories tool (avoids circular import since core_tools loads first)
 # This runs at import-time, after both modules are available
@@ -289,7 +296,7 @@ def get_status_report() -> str:
 # --- Tool keywords for fast-path detection ---
 _TOOL_KEYWORDS = {
     'weather': 'check_weather', 'temperature': 'check_weather', 'rain': 'check_weather',
-    'hot': 'check_weather', 'cold': 'check_weather', 'weather forecast': 'check_weather',
+    'hot': 'check_weather', 'cold': 'check_weather', 'weather forecast': 'check_weather', 'mausam': 'check_weather',
     'journal': 'read_journal', 'diary': 'read_journal',
     'earthquake': 'get_earthquakes', 'earthquakes': 'get_earthquakes', 'quake': 'get_earthquakes', 'seismic': 'get_earthquakes',
     'briefing': 'daily_briefing', 'brief me': 'daily_briefing', 'intelligence': 'daily_briefing',
@@ -315,8 +322,11 @@ def _detect_tool_shortcut(prompt: str):
     # Market, financial, and face-search queries take precedence over generic keywords
     if any(k in lower for k in ['stock', 'share', 'market', 'ticker', 'nifty', 'sensex', 'chronos', 'face search', 'facesearch', 'reverse face']):
         return None
+    # Specific fast paths that contain a generic keyword ('tab', 'briefing') win
+    if _RE_CLOSE_TAB.search(lower) or _RE_SWITCH_TAB.search(lower) or any(t in lower for t in commands.CHIEF_OF_STAFF_TRIGGERS):
+        return None
     for keyword, tool_name in _TOOL_KEYWORDS.items():
-        if keyword in lower:
+        if _has_keyword(keyword, lower):
             return tool_name
     return None
 
@@ -479,7 +489,7 @@ _MAX_HISTORY = 20  # Prevent unbounded memory growth
 def _needs_tools(prompt: str) -> bool:
     """Check if the prompt likely needs tool access."""
     lower = prompt.lower()
-    return any(word in lower for word in _TOOL_SIGNAL_WORDS)
+    return any(_has_keyword(word, lower) for word in _TOOL_SIGNAL_WORDS)
 
 def _safe_print(text: str):
     """Prints text safely on Windows terminals without crashing on unsupported Unicode characters."""
@@ -543,6 +553,9 @@ def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
     return _agent_path(turn)
 
 
+_RE_LEADING_FILLER = re.compile(r'^(?:(?:um+|uh+|erm|hmm+|so|okay|ok)[,.]?\s+)+')
+
+
 class _Turn:
     """One user request as it moves through the routing stages."""
 
@@ -553,7 +566,8 @@ class _Turn:
 
     def set_prompt(self, prompt: str):
         self.prompt = prompt
-        self.lower = prompt.lower().strip()
+        # Whisper adds end punctuation and keeps fillers: "Um, what time is it?"
+        self.lower = _RE_LEADING_FILLER.sub('', prompt.lower().strip()).rstrip('.?!, ')
 
     def reply(self, speech: str, save_memory: bool = True, speak: bool = True) -> str:
         """Finish the turn through _fast_respond (history, memory, log, TTS)."""
@@ -603,9 +617,14 @@ def _tool_reply(tool_name: str, kwargs: dict, template: str = "{}"):
 
 # ═══ Stage 1: direct persona addressing, intents and canned replies ═══
 
+# Common Whisper mishearings of the wake word
+_RE_MISHEARD_ALFRED = re.compile(r'^\s*(?:alford|alfread|alfredo|elfred|alfrid|al fred)\b[,.:]?\s*', re.IGNORECASE)
+
+
 def _route_direct_address(turn: _Turn):
     """Handle "Friday, ..." style addressing. May rewrite the turn's prompt."""
-    addressed_target, remaining_cmd = persona_engine.check_direct_address(turn.prompt)
+    prompt = _RE_MISHEARD_ALFRED.sub('alfred, ', turn.prompt, count=1)
+    addressed_target, remaining_cmd = persona_engine.check_direct_address(prompt)
     if not addressed_target:
         return None
     if addressed_target != persona_engine.get_active_persona().name:
@@ -626,7 +645,8 @@ def _route_direct_address(turn: _Turn):
 _TIME_QUERIES = {'what time is it', 'what is the time', 'tell me the time', 'current time'}
 _STUDY_CONFIRM_WORDS = ['yes', 'yeah', 'sure', 'do it', 'confirm', 'start']
 _STUDY_START_PHRASES = ['i am studying', 'time to study', 'start protocol omega', 'start focus mode', 'study mode']
-_STUDY_STOP_PHRASES = ['stop studying', 'stop protocol omega', 'stop focus mode', 'deactivate protocol omega']
+_STUDY_STOP_PHRASES = ['stop studying', 'stop protocol omega', 'stop focus mode', 'deactivate protocol omega',
+                       *commands.FOCUS_DEACTIVATE]
 _CREATE_ROUTINE_PREFIXES = ('create a routine', 'create routine', 'make a routine', 'new routine')
 _PERSONA_MENU_PHRASES = ["switch persona", "change persona", "switch voice", "change voice", "switch personality"]
 
@@ -729,8 +749,9 @@ def _reply_canned(turn, canned):
 _PRELUDE_ROUTES = [
     (lambda turn: turn.lower in _TIME_QUERIES, _reply_current_time),
     (_is_awaiting_study_confirmation, _reply_study_confirmation),
-    (_contains_any(*_STUDY_START_PHRASES), _reply_study_start),
+    # Stop first: "stop study mode" contains the start phrase "study mode"
     (_contains_any(*_STUDY_STOP_PHRASES), _reply_study_stop),
+    (_contains_any(*_STUDY_START_PHRASES), _reply_study_start),
     (_match_routine, _reply_run_routine),
     (_starts_with_any(*_CREATE_ROUTINE_PREFIXES), _reply_create_routine),
     (_match_persona_switch, _reply_persona_switch),
@@ -809,6 +830,8 @@ def _reply_schedule_event(turn, _match):
 
 def _match_calendar_date(turn):
     """Check the calendar first whenever a date is mentioned with calendar-ish intent."""
+    if _detect_tool_shortcut(turn.lower) or _match_stock_quote(turn) or _match_stock_forecast(turn):
+        return None  # "what's the weather today" is about the weather, not the calendar
     date_match = _RE_CAL_DATE.search(turn.lower)
     has_cal_intent = any(sig in turn.lower for sig in _CAL_INTENT_SIGNALS) or len(turn.lower.split()) <= 4
     return date_match if date_match and has_cal_intent else None
@@ -975,6 +998,24 @@ _SPOTIFY_PAUSE = ['pause music', 'pause spotify', 'pause the music', 'stop music
 _SPOTIFY_RESUME = ['resume music', 'resume spotify', 'resume the music', 'continue music', 'continue playing', 'unpause', 'resume playback', 'resume', 'gaana shuru karo', 'gaana chalu karo', 'chalu karo']
 _SPOTIFY_SKIP = ['skip', 'next song', 'next track', 'skip song', 'skip track', 'skip this', 'play next', 'agla gaana', 'next gaana', 'gaana badlo']
 _SPOTIFY_PREVIOUS = ['previous song', 'previous track', 'go back', 'last song', 'play previous', 'previous', 'pichla gaana', 'piche karo']
+
+
+# One-word controls only count as the command itself ("pause", "skip it"), never
+# mid-sentence ("update my resume", "take a pause and think", "meeting chalu karo").
+_BARE_SPOTIFY_TRIGGERS = {'pause', 'resume', 'unpause', 'skip', 'previous', 'go back', 'band karo', 'chalu karo'}
+
+
+def _spotify_trigger(phrases):
+    def matcher(turn):
+        text = _music_text(turn)
+        for p in phrases:
+            if p not in _BARE_SPOTIFY_TRIGGERS:
+                if p in turn.lower:
+                    return True
+            elif text == p or (text.startswith(p + ' ') and len(text.split()) <= len(p.split()) + 1):
+                return True
+        return False
+    return matcher
 
 
 def _spotify_control(tool_name: str, log_name: str, speech: str = None):
@@ -1252,7 +1293,7 @@ def _reply_stock_quote(turn, _match):
     clean_sym = turn.lower
     for trig in commands.STOCK_QUOTE_TRIGGERS + ['stock price of', 'price of', 'quote for', 'stock quote', 'price', 'share', 'stock']:
         clean_sym = clean_sym.replace(trig, '')
-    clean_sym = re.sub(r'\b(for|of|the|what is|how is|check|batao|kya hai)\b', ' ', clean_sym).strip() or "NIFTY"
+    clean_sym = re.sub(r'\b(for|of|the|what is|how is|check|batao|kya hai|ka)\b', ' ', clean_sym).strip() or "NIFTY"
     print(f"[Fast-path] Stock Quote for: '{clean_sym}'")
     return turn.reply(core_tools.execute_tool("get_stock_quote", {"symbol": clean_sym}))
 
@@ -1324,11 +1365,11 @@ _FAST_PATH_ROUTES = [
     (_match_daily_rotation, _reply_daily_rotation),
     (_match_hindi_play, _reply_hindi_play),
     (_match_play, _reply_play),
-    (_contains_any(*_SPOTIFY_NOW_PLAYING), _spotify_control("get_now_playing", "get now playing")),
-    (_contains_any(*_SPOTIFY_PAUSE), _spotify_control("spotify_pause", "pause", "Music paused, sir.")),
-    (_contains_any(*_SPOTIFY_RESUME), _spotify_control("spotify_resume", "resume", "Resuming playback, sir.")),
-    (_contains_any(*_SPOTIFY_SKIP), _spotify_control("spotify_skip", "skip", "Skipping to the next track, sir.")),
-    (_contains_any(*_SPOTIFY_PREVIOUS), _spotify_control("spotify_previous", "previous", "Going back to the previous track, sir.")),
+    (_spotify_trigger(_SPOTIFY_NOW_PLAYING), _spotify_control("get_now_playing", "get now playing")),
+    (_spotify_trigger(_SPOTIFY_PAUSE), _spotify_control("spotify_pause", "pause", "Music paused, sir.")),
+    (_spotify_trigger(_SPOTIFY_RESUME), _spotify_control("spotify_resume", "resume", "Resuming playback, sir.")),
+    (_spotify_trigger(_SPOTIFY_SKIP), _spotify_control("spotify_skip", "skip", "Skipping to the next track, sir.")),
+    (_spotify_trigger(_SPOTIFY_PREVIOUS), _spotify_control("spotify_previous", "previous", "Going back to the previous track, sir.")),
     # Messaging, status and reminders
     (_match_whatsapp, _reply_whatsapp),
     (_matches_trigger_phrase(_STATUS_TRIGGERS), _reply_status),
@@ -1541,7 +1582,7 @@ _AGENT_ROUTE_KEYWORDS = {
               'stock', 'stocks', 'share', 'shares', 'nifty', 'sensex', 'ticker', 'chronos', 'face search', 'facesearch'],
     'system': ['app', 'open', 'launch', 'file', 'create', 'delete', 'rename', 'move',
                'volume', 'mute', 'brightness', 'wifi', 'bluetooth', 'battery', 'lock',
-               'sleep', 'shutdown', 'screenshot', 'screen', 'mouse', 'click', 'type',
+               'sleep', 'shutdown', 'shut down', 'screenshot', 'screen', 'mouse', 'click', 'type',
                'keyboard', 'press', 'skill', 'mirror'],
     'memory': ['remind', 'reminder', 'task', 'todo', 'journal', 'diary', 'fact',
                'remember', 'forget', 'library', 'recall',
