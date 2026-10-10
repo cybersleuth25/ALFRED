@@ -20,6 +20,7 @@ import struct
 import pyaudio
 import voice_engine
 import shared
+import aec_engine
 
 # Ensure UTF-8 console output on Windows to support Devanagari Hindi characters without crashing
 if sys.platform == "win32":
@@ -155,6 +156,8 @@ except Exception as e:
     print(f"[STT Error] Microphone not found: {e}")
     mic = None
 
+_aec_mic = aec_engine.make_sr_source() if aec_engine.aec_enabled() else None
+
 # ── Wake Word Configuration ──
 WAKE_WORD = "alfred"
 WAKE_SYNONYMS = [
@@ -210,18 +213,18 @@ def _vosk_listen_for_wake(synonyms: list, prompt: str) -> bool:
     pa = None
     stream = None
     try:
-        pa = pyaudio.PyAudio()
-        
-        # Find the default input device
-        dev_info = pa.get_default_input_device_info()
-        
-        stream = pa.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=VOSK_RATE,
-            input=True,
-            frames_per_buffer=VOSK_CHUNK,
-        )
+        if aec_engine.aec_enabled():
+            aec_engine.install_playback_hook()
+            stream = aec_engine.open_stream()  # shared, echo-cancelled 16 kHz mono
+        else:
+            pa = pyaudio.PyAudio()
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=VOSK_RATE,
+                input=True,
+                frames_per_buffer=VOSK_CHUNK,
+            )
 
         rec = KaldiRecognizer(_vosk_model, VOSK_RATE)
         if _vosk_spk_model:
@@ -247,8 +250,10 @@ def _vosk_listen_for_wake(synonyms: list, prompt: str) -> bool:
                 print("\n[Auto-Wake Triggered by Facial Recognition]")
                 return True
 
-            # Don't listen while Alfred is speaking or during echo reverb cooldown (prevents self-wake)
-            if voice_engine.is_speaking() or (time.time() - voice_engine.get_last_spoken_time() < 0.6):
+            # Don't listen while Alfred is speaking or during echo reverb cooldown (prevents self-wake).
+            # The barge-in monitor owns the mic while he speaks; AEC lets the cooldown be short.
+            cooldown = 0.25 if aec_engine.is_cancelling() else 0.6
+            if voice_engine.is_speaking() or (time.time() - voice_engine.get_last_spoken_time() < cooldown):
                 time.sleep(0.1)
                 # Flush any mic buffer accumulated during speech so we don't process old speaker audio
                 try:
@@ -360,8 +365,11 @@ def listen_for_command() -> str:
     Listens for the actual user command AFTER the wake word is confirmed.
     Uses Google STT for maximum transcription accuracy.
     """
-    if not mic:
+    source_mic = _aec_mic or mic
+    if not source_mic:
         return ""
+    if _aec_mic:
+        aec_engine.install_playback_hook()
 
     # Wait for Alfred to finish speaking before listening (prevents self-echo
     # from bleeding into the mic and miscalibrating the noise floor)
@@ -371,9 +379,10 @@ def listen_for_command() -> str:
         if time.time() - _wait_start > 10:  # Safety timeout
             break
     # Generous pause after speech ends to let audio reverb and hardware buffers drain completely
-    time.sleep(0.5)
+    # (AEC removes the speaker tail itself, so a short pause is enough there).
+    time.sleep(0.2 if aec_engine.is_cancelling() else 0.5)
 
-    with mic as source:
+    with source_mic as source:
         print("\n[Alfred is listening... (English & Hindi enabled)]")
         # NOTE: Do NOT call adjust_for_ambient_noise here — it eats the first 500ms of user speech!
         # Background dynamic_energy_threshold handles noise floor tracking automatically.

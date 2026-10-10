@@ -105,6 +105,23 @@ _is_speaking = threading.Event()
 _last_spoken_time = 0.0
 _last_spoken_text = ""
 
+# ── Playback reference hook (for acoustic echo handling in aec_engine) ──
+# Listeners get (audio_path, time.time()) when a clip starts playing and
+# (None, time.time()) when it stops, so they can line mic audio up with what we play.
+_playback_listeners = []
+
+def add_playback_listener(fn):
+    if fn not in _playback_listeners:
+        _playback_listeners.append(fn)
+
+def _notify_playback(path):
+    now = time.time()
+    for fn in list(_playback_listeners):
+        try:
+            fn(path, now)
+        except Exception:
+            pass
+
 def _sanitize_for_tts(text: str) -> str:
     """Strip problematic characters for TTS while preserving Latin and Devanagari Hindi characters."""
     # Fix garbled UTF-8 degree symbols and arrows
@@ -210,6 +227,7 @@ async def _speak_async(text: str):
                 continue
                 
             mci('play alfred_audio', None, 0, 0)
+            _notify_playback(tmp_path)
             _is_speaking.set()
             
             buf = ctypes.create_unicode_buffer(128)
@@ -228,6 +246,7 @@ async def _speak_async(text: str):
                 await asyncio.sleep(0.05)
                 
             mci('close alfred_audio', None, 0, 0)
+            _notify_playback(None)
             
     await asyncio.gather(producer(), consumer())
     global _last_spoken_time
@@ -446,6 +465,7 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
                 continue
             
             mci('play alfred_audio', None, 0, 0)
+            _notify_playback(tmp_path)
             _is_speaking.set()
             
             buf = ctypes.create_unicode_buffer(128)
@@ -464,6 +484,7 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
                 await asyncio.sleep(0.05)
             
             mci('close alfred_audio', None, 0, 0)
+            _notify_playback(None)
     
     await asyncio.gather(producer(), consumer())
     global _last_spoken_time

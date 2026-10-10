@@ -61,23 +61,31 @@ def _calculate_rms(audio_chunk: bytes) -> float:
     return math.sqrt(sum_squares / count)
 
 
+_FRAME = 1600  # 100 ms at 16 kHz
+_ECHO_WINDOW_S = 1.5
+_MAX_ECHO_LAG = 8000  # 0.5 s speaker->mic delay budget (MCI start-up, Bluetooth)
+
+
+def _open_mic():
+    """Echo-cancelled shared mic when available, else a private PyAudio stream."""
+    import aec_engine
+    if aec_engine.aec_enabled():
+        aec_engine.install_playback_hook()
+        return aec_engine.open_stream(), None
+    import pyaudio
+    pa = pyaudio.PyAudio()
+    return pa.open(format=pyaudio.paInt16, channels=1, rate=16000, input=True, frames_per_buffer=_FRAME), pa
+
+
 def _barge_in_worker():
     """Background thread that actively listens to the mic during speech playback."""
-    global _last_interruption_phrase
-    import pyaudio
     import voice_engine
+    import aec_engine
 
     pa = None
     stream = None
     try:
-        pa = pyaudio.PyAudio()
-        stream = pa.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=16000,
-            input=True,
-            frames_per_buffer=1600  # ~100ms chunks
-        )
+        stream, pa = _open_mic()
 
         model = _get_vosk_model()
         rec = None
@@ -86,20 +94,62 @@ def _barge_in_worker():
             rec = KaldiRecognizer(model, 16000)
             rec.SetWords(False)
 
+        gate = aec_engine.InterruptGate()
+        recent = []                   # (end_time, bytes) for the echo-correlation fallback
         consecutive_voice_frames = 0
-        energy_threshold = 850.0  # RMS threshold for loud user interruption
+        started = False
+
+        def is_own_echo() -> bool:
+            """Plain-mic fallback: does the last ~1.5 s of mic follow what we just played?"""
+            if not recent:
+                return False
+            import numpy as np
+            mic = np.frombuffer(b"".join(d for _, d in recent), dtype=np.int16)
+            t0 = recent[-1][0] - len(mic) / 16000
+            lag_s = _MAX_ECHO_LAG / 16000
+            ref = aec_engine.playback_reference.segment(t0 - lag_s, len(mic) / 16000 + lag_s)
+            # ref[lag] lines up with mic[0] for a speaker->mic delay of (max_lag - lag)
+            return aec_engine.is_echo(mic, ref, max_lag=_MAX_ECHO_LAG)
+
+        def interrupt(phrase, why):
+            global _last_interruption_phrase
+            _last_interruption_phrase = phrase
+            _interrupted_event.set()
+            print(f"\n[Barge-In] 🛑 {why} -> Stopping speech immediately.")
+            voice_engine.stop_speaking()
 
         while not _stop_monitoring_flag.is_set():
+            # speak() starts us before TTS has produced audio; wait for playback, stop when it ends.
             if not voice_engine.is_speaking():
-                break
+                if started:
+                    break
+                time.sleep(0.05)
+                try:  # discard pre-speech audio
+                    avail = stream.get_read_available()
+                    if avail > 0:
+                        stream.read(avail, exception_on_overflow=False)
+                except Exception:
+                    pass
+                continue
+            started = True
 
             try:
-                data = stream.read(1600, exception_on_overflow=False)
+                data = stream.read(_FRAME, exception_on_overflow=False)
             except Exception:
+                if getattr(stream, "closed", False):
+                    break
+                time.sleep(0.05)
                 continue
-
             if not data:
                 continue
+
+            cancelling = aec_engine.is_cancelling()
+            rms = _calculate_rms(data)
+            gate.feed(rms)
+            if not cancelling:
+                recent.append((time.time(), data))
+                while len(recent) > _ECHO_WINDOW_S * 10:
+                    recent.pop(0)
 
             # 1. Phonetic / Keyword Interruption via Vosk
             if rec:
@@ -111,34 +161,23 @@ def _barge_in_worker():
                     text = part.get("partial", "").lower().strip()
 
                 if text:
-                    # Ignore Alfred's own voice leaking from computer speakers
-                    if voice_engine.is_self_echo(text):
-                        continue
-
-                    # Check for explicit user interrupt words only
                     matched = [w for w in INTERRUPT_KEYWORDS if w in text]
-
-                    if matched:
-                        _last_interruption_phrase = text
-                        _interrupted_event.set()
-                        print(f"\n[Barge-In] 🛑 User interrupted with '{matched[0]}': '{text}' -> Stopping speech immediately.")
-                        voice_engine.stop_speaking()
+                    if matched and _is_users_interrupt(text, gate, cancelling, voice_engine.is_self_echo, is_own_echo):
+                        interrupt(text, f"User interrupted with '{matched[0]}': '{text}'")
                         break
+                    if matched:
+                        rec.Reset()  # drop Alfred's own keyword so it can't linger in later partials
 
-            # 2. RMS Energy Fallback — raised threshold (2500) to prevent speaker audio from self-triggering
-            rms = _calculate_rms(data)
-            if rms > 2500.0:
+            # 2. RMS Energy Fallback: sustained loud voice clearly above the residual echo
+            if rms > max(2500.0, gate.floor * gate.margin):
                 consecutive_voice_frames += 1
-                if consecutive_voice_frames >= 4:  # ~400ms of sustained loud external voice
-                    _last_interruption_phrase = "[voice energy cutoff]"
-                    _interrupted_event.set()
-                    print(f"\n[Barge-In] 🛑 Loud voice cutoff detected (RMS: {int(rms)}) -> Stopping speech.")
-                    voice_engine.stop_speaking()
+                if consecutive_voice_frames >= 4 and (cancelling or not is_own_echo()):  # ~400 ms
+                    interrupt("[voice energy cutoff]", f"Loud voice cutoff detected (RMS: {int(rms)})")
                     break
             else:
                 consecutive_voice_frames = max(0, consecutive_voice_frames - 1)
 
-    except Exception as e:
+    except Exception:
         # Silently fail if microphone device is locked or unavailable
         pass
     finally:
@@ -153,6 +192,26 @@ def _barge_in_worker():
                 pa.terminate()
             except Exception:
                 pass
+
+
+def _is_users_interrupt(text, gate, cancelling, is_self_echo, is_own_echo) -> bool:
+    """
+    An interrupt keyword was recognised while Alfred talks. Is it the user, not Alfred?
+
+    - Acoustic: the mic must have been clearly louder than the echo/noise floor
+      (InterruptGate). With Windows AEC on, Alfred's residual sits near the floor.
+    - Text (second layer): voice_engine.is_self_echo. Under AEC a short keyword
+      ("stop", "alfred") with real voice energy is trusted even if Alfred's
+      sentence contains that word; longer phrases still go through the text check.
+    - Plain mic (no AEC): reject if the recent mic audio correlates with playback.
+    """
+    if not gate.voice_present():
+        return False
+    if is_self_echo(text) and not (cancelling and len(text.split()) <= 2):
+        return False
+    if not cancelling and is_own_echo():
+        return False
+    return True
 
 
 def start_monitoring():
