@@ -12,6 +12,7 @@ Uses a TWO-STAGE approach to eliminate false triggers from background noise:
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -93,13 +94,21 @@ def _get_groq_client():
     return _groq_client
 
 
+from stt_guard import MIN_SPEECH_RMS, audio_rms as _audio_rms, is_whisper_hallucination
+
+
 def _transcribe_with_groq(audio) -> str:
     """
     Ultra-low latency multilingual transcription (<250ms) using Groq whisper-large-v3-turbo.
     Supports English, Hindi, and Hinglish with extreme speed and acoustic precision.
+    Silence, noise and Whisper hallucinations come back as "".
     """
     client = _get_groq_client()
     if not client:
+        return ""
+    rms = _audio_rms(audio)
+    if rms < MIN_SPEECH_RMS:
+        print(f"[STT] Too quiet to be speech (rms {rms:.0f}); skipped.")
         return ""
     try:
         import io
@@ -119,14 +128,19 @@ def _transcribe_with_groq(audio) -> str:
             file=("speech.wav", bio.getvalue()),
             model=model_name,
             prompt=prompt,
-            temperature=0.0
+            temperature=0.0,
+            response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
         )
-        text = resp.text.strip()
+        text = (resp.text or "").strip()
+        segments = getattr(resp, "segments", None) or (getattr(resp, "model_extra", None) or {}).get("segments")
         elapsed = round(time.time() - t0, 3)
-        if text:
-            print(f"You (Groq {model_name}, {elapsed}s): {text}")
-            return text
-        return ""
+        if not text:
+            return ""
+        if is_whisper_hallucination(text, segments, rms):
+            print(f"[STT] Ignored likely Whisper hallucination: '{text}'")
+            return ""
+        print(f"You (Groq {model_name}, {elapsed}s): {text}")
+        return text
     except Exception as e:
         error_type = type(e).__name__
         print(f"[STT Groq {error_type}]: {e}")
