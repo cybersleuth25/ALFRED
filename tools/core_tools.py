@@ -1054,6 +1054,8 @@ CANCEL_WORDS = {"cancel", "no", "abort", "don't", "do not", "stop"}
 _PENDING_TTL_SECONDS = 120
 _pending_action = None  # (tool_name, kwargs, created_at)
 _pending_lock = threading.RLock()  # re-entrant: _announce_pending reads state while held
+_pending_seq = 0  # bumped per parked call; stale remote buttons can't approve a newer one
+_approval_listeners = []  # fn(info_or_None), told whenever the pending call changes
 
 # "Always allow": exact calls the user has trusted from the notch. Only low-blast-radius
 # tools are eligible — never shutdown, memory wipes, deletions or new code/skills.
@@ -1104,19 +1106,45 @@ def pending_action_info():
             "summary": _describe_call(tool_name, kwargs),
             "expires_in": int(_PENDING_TTL_SECONDS - (time.time() - created)),
             "can_always": tool_name in ALWAYS_ELIGIBLE_TOOLS,
+            "id": _pending_seq,
         }
 
 
+def add_approval_listener(fn):
+    """Registers fn(info) for every change to the pending call (info is None once resolved).
+    Listeners may be called from any thread and must not block — hand network I/O off."""
+    if fn not in _approval_listeners:
+        _approval_listeners.append(fn)
+
+
+def remove_approval_listener(fn):
+    if fn in _approval_listeners:
+        _approval_listeners.remove(fn)
+
+
 def _announce_pending():
+    info = pending_action_info()
     try:
         import shared
-        shared.event_queue.put({"type": "approval", "value": pending_action_info()})
+        shared.event_queue.put({"type": "approval", "value": info})
     except Exception:
         pass
+    for fn in list(_approval_listeners):
+        try:
+            fn(info)
+        except Exception as e:
+            print(f"[Approval] Listener failed: {e}")
 
 
-def handle_confirmation_reply(text: str):
-    """If a gated action is pending and `text` confirms/cancels it, act and return a reply; else None."""
+def _is_live(pending, expected_id) -> bool:
+    if pending is None or time.time() - pending[2] >= _PENDING_TTL_SECONDS:
+        return False
+    return expected_id is None or expected_id == _pending_seq
+
+
+def handle_confirmation_reply(text: str, expected_id=None):
+    """If a gated action is pending and `text` confirms/cancels it, act and return a reply; else None.
+    With expected_id, only the pending call with that `pending_action_info()["id"]` is resolved."""
     global _pending_action
     reply = text.lower().strip().rstrip(".!")
     with _pending_lock:
@@ -1124,24 +1152,26 @@ def handle_confirmation_reply(text: str):
         if pending is None or time.time() - pending[2] >= _PENDING_TTL_SECONDS:
             _pending_action = None
             return None
+        if not _is_live(pending, expected_id):
+            return None
         if reply in CONFIRM_WORDS:
             _pending_action = None
         elif reply in CANCEL_WORDS:
             _pending_action = None
-            _announce_pending()
-            return f"Cancelled: {_describe_call(pending[0], pending[1])}."
         else:
             return None
     _announce_pending()
+    if reply in CANCEL_WORDS:
+        return f"Cancelled: {_describe_call(pending[0], pending[1])}."
     return _run_tool(pending[0], pending[1])
 
 
-def allow_pending_always():
+def allow_pending_always(expected_id=None):
     """Runs the pending call and trusts that exact call from now on. None if nothing eligible is pending."""
     global _pending_action
     with _pending_lock:
         pending = _pending_action
-        if pending is None or time.time() - pending[2] >= _PENDING_TTL_SECONDS or pending[0] not in ALWAYS_ELIGIBLE_TOOLS:
+        if not _is_live(pending, expected_id) or pending[0] not in ALWAYS_ELIGIBLE_TOOLS:
             return None
         _pending_action = None
         trusted = _load_always()
@@ -1163,7 +1193,7 @@ def execute_tool(tool_name: str, kwargs: dict) -> str:
     Dynamically executes a tool based on the string name from the LLM.
     Tools in CONFIRMATION_REQUIRED_TOOLS are parked until the user says "confirm".
     """
-    global _pending_action
+    global _pending_action, _pending_seq
     if tool_name not in TOOL_REGISTRY:
         return f"Error: Tool '{tool_name}' not found."
 
@@ -1171,6 +1201,7 @@ def execute_tool(tool_name: str, kwargs: dict) -> str:
         if tool_name in ALWAYS_ELIGIBLE_TOOLS and _describe_call(tool_name, kwargs) in _load_always():
             return _run_tool(tool_name, kwargs)
         with _pending_lock:
+            _pending_seq += 1
             _pending_action = (tool_name, dict(kwargs), time.time())
         _announce_pending()
         return (f"CONFIRMATION REQUIRED: I need your approval to run {_describe_call(tool_name, kwargs)}. "

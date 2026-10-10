@@ -12,6 +12,7 @@ This module works independently of the Telegram bot polling loop.
 
 import os
 import asyncio
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -42,42 +43,32 @@ def _get_bot():
     return _bot_instance
 
 
-def _run_async(coro):
-    """Run an async coroutine from synchronous code safely."""
+_loop = None
+_loop_lock = threading.Lock()
+
+
+def _get_loop():
+    """One long-lived event loop on a daemon thread for every notifier call.
+
+    The cached Bot's HTTP client binds to the loop it first ran on, so a fresh
+    asyncio.run() loop per call failed with "Event loop is closed" from the 2nd send on."""
+    global _loop
+    with _loop_lock:
+        if _loop is None or _loop.is_closed():
+            _loop = asyncio.new_event_loop()
+            threading.Thread(target=_loop.run_forever, daemon=True, name="TelegramNotifier").start()
+        return _loop
+
+
+def _run_async(coro, timeout: float = 30):
+    """Run an async coroutine from synchronous code (any thread, even inside another loop)."""
+    future = asyncio.run_coroutine_threadsafe(coro, _get_loop())
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    
-    if loop and loop.is_running():
-        # We're inside an existing event loop (e.g., the Telegram polling loop)
-        # Schedule the coroutine as a task instead
-        import threading
-        result = [None]
-        exception = [None]
-        
-        def _thread_runner():
-            new_loop = asyncio.new_event_loop()
-            try:
-                result[0] = new_loop.run_until_complete(coro)
-            except Exception as e:
-                exception[0] = e
-            finally:
-                new_loop.close()
-        
-        t = threading.Thread(target=_thread_runner, daemon=True)
-        t.start()
-        t.join(timeout=15)
-        if exception[0]:
-            print(f"[Telegram Notifier] Async execution failed: {exception[0]}")
-            return None
-        return result[0]
-    else:
-        try:
-            return asyncio.run(coro)
-        except Exception as e:
-            print(f"[Telegram Notifier] asyncio.run failed: {e}")
-            return None
+        return future.result(timeout=timeout)
+    except Exception as e:
+        future.cancel()
+        print(f"[Telegram Notifier] Async execution failed: {e!r}")
+        return None
 
 
 async def _send_message_async(text: str):

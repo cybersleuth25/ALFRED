@@ -6,7 +6,7 @@ import time
 from dotenv import load_dotenv
 import telegram
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters, ContextTypes
 import llm_engine
 import media_control
 import voice_engine
@@ -28,8 +28,8 @@ import functools
 
 def _is_authorized(update: Update) -> bool:
     """Check if the message sender is the authorized user."""
-    user_id = str(update.effective_user.id)
-    if user_id != TELEGRAM_ALLOWED_USER_ID:
+    user_id = str(update.effective_user.id) if update.effective_user else None
+    if not TELEGRAM_ALLOWED_USER_ID or user_id != TELEGRAM_ALLOWED_USER_ID:
         print(f"\n[Telegram Bot] ⚠️ UNAUTHORIZED attempt from User ID: {user_id}")
         return False
     return True
@@ -39,7 +39,10 @@ def authorized_only(func):
     @functools.wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
         if not _is_authorized(update):
-            await update.message.reply_text("Unauthorized access.")
+            if update.callback_query:
+                await update.callback_query.answer("Unauthorized access.", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text("Unauthorized access.")
             return
         return await func(update, context, *args, **kwargs)
     return wrapper
@@ -749,6 +752,12 @@ def start_telegram_bot_loop():
     # Facial OSINT & Reverse Face Search
     app.add_handler(CommandHandler("facesearch", facesearch_command))
 
+
+    # Remote approvals for gated tool calls (Allow / Deny / Always buttons)
+    import telegram_approvals
+    app.add_handler(CallbackQueryHandler(
+        authorized_only(telegram_approvals.handle_callback), pattern=rf"^{telegram_approvals.CALLBACK_PREFIX}:"))
+    telegram_approvals.install(app.bot, loop)
 
     # Message Handlers
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
