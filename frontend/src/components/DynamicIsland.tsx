@@ -8,13 +8,20 @@ import type { BotMood } from "../mascot/butlerBot";
 
 type OrbState = "idle" | "listening" | "processing" | "speaking";
 type Mode = "hidden" | "compact" | "expanded";
-type View = "overview" | "approval";
+type View = "overview" | "approval" | "health";
 
 export interface PendingApproval {
   tool: string;
   summary: string;
   expires_in: number;
   can_always?: boolean;
+}
+
+/** A reminder or sentry alert from the event stream: the notch peeks, the butler may step out */
+export interface NotchAlert {
+  id: number;
+  kind: "reminder" | "sentry";
+  text: string;
 }
 
 export interface DynamicIslandProps {
@@ -24,22 +31,59 @@ export interface DynamicIslandProps {
   onSwitchPersona: (name: string) => void;
   sentryActive?: boolean;
   approval?: PendingApproval | null;
+  alert?: NotchAlert | null;
   /** Rendered inside the frameless desktop window (desktop_island.py) */
   standalone?: boolean;
   onClose?: () => void;
 }
 
+// Polled snapshots carry `at` (ms) so the clocks can tick locally between polls
 interface FocusState {
   active: boolean;
   phase: string;
   remaining: number;
+  at: number;
 }
 
 interface NowPlaying {
   song: string;
   artist: string;
   playing: boolean;
+  progress_ms?: number;
+  duration_ms?: number;
+  at: number;
 }
+
+interface MeetingStatus {
+  active: boolean;
+  elapsed_seconds: number;
+  title?: string;
+  at: number;
+}
+
+interface HealthCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail?: string;
+  fix?: string;
+}
+
+interface Health {
+  ok: boolean;
+  checks: HealthCheck[];
+}
+
+// Live activities, most relevant first; the compact notch only has room for the top one
+type Activity =
+  | { kind: "approval" }
+  | { kind: "voice" }
+  | { kind: "meeting"; elapsed: number }
+  | { kind: "focus"; remaining: number; frac: number; phase: string }
+  | { kind: "music"; frac: number }
+  | { kind: "sentry" }
+  | { kind: "git"; changes: number };
+const ACTIVITY_W: Record<Activity["kind"], number> = { approval: 58, voice: 22, meeting: 50, focus: 56, music: 44, sentry: 14, git: 30 };
 
 declare global {
   interface Window {
@@ -47,8 +91,12 @@ declare global {
       api?: {
         set_shape?: (x: number, y: number, w: number, h: number, r: number, hidden: boolean) => void;
         close?: () => void;
+        butler_out?: (reason: string, accent: string) => void;
+        butler_home?: () => void;
       };
     };
+    /** Called by desktop_island.py when the desktop butler is clicked / back home */
+    __alfredNotch?: { open: () => void; butlerBack: () => void };
   }
 }
 
@@ -81,8 +129,14 @@ const CSS = `
 .ci .round { width:22px; height:22px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.12); color:var(--dim3); display:grid; place-items:center; font-size:11px; }
 .ci .round:hover { color:var(--ink); }
 @keyframes ci-eq { 0%,100% { transform: scaleY(.3) } 50% { transform: scaleY(1) } }
+@keyframes ci-rec { 0%,100% { opacity:1 } 50% { opacity:.3 } }
+.ci .rec { animation: ci-rec 1.6s ease-in-out infinite; }
+.ci .chip { height:22px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.12); color:var(--dim); font:500 10.5px/1 system-ui,"Segoe UI",sans-serif; padding:0 8px; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+.ci button.chip:hover { border-color:rgba(255,255,255,.24); color:var(--ink); }
 .ci .eq i { display:block; width:2.5px; height:12px; border-radius:2px; animation: ci-eq .8s ease-in-out infinite; transform-origin:center; }
 `;
+
+const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
 const greeting = (h: string) => {
   const hr = new Date().getHours();
@@ -96,17 +150,27 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   onSwitchPersona,
   sentryActive = false,
   approval = null,
+  alert = null,
   standalone = false,
   onClose,
 }) => {
   const [hovered, setHovered] = useState(false);
   const [open, setOpen] = useState(false);
-  const [approvalFolded, setApprovalFolded] = useState(false);
+  // Summary of the approval whose card is unfolded (null: folded, or the butler went to fetch you)
+  const [approvalCard, setApprovalCard] = useState<string | null>(null);
   const [recentCaption, setRecentCaption] = useState(false);
   const [finished, setFinished] = useState(false);
   const [sleepy, setSleepy] = useState(false);
   const [focus, setFocus] = useState<FocusState | null>(null);
   const [music, setMusic] = useState<NowPlaying | null>(null);
+  const [focusTotal, setFocusTotal] = useState({ phase: "", total: 0 });
+  const [meeting, setMeeting] = useState<MeetingStatus | null>(null);
+  const [gitChanges, setGitChanges] = useState(0);
+  const [health, setHealth] = useState<Health | null>(null); // null: no /api/health, pill hidden
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const [peek, setPeek] = useState<string | null>(null);
+  const [butlerOut, setButlerOut] = useState(false);
   const [earOn, setEarOn] = useState(false);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -147,6 +211,25 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     });
   };
 
+  // Desktop butler (desktop window only): he steps out of the notch when something needs you
+  const [desktopButler, setDesktopButler] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("alfred_notch_desktop_butler") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleDesktopButler = () => {
+    const next = !desktopButler;
+    setDesktopButler(next);
+    try {
+      localStorage.setItem("alfred_notch_desktop_butler", String(next));
+    } catch {
+      // storage unavailable; setting lasts for this session
+    }
+    if (!next) window.pywebview?.api?.butler_home?.();
+  };
+
   const toggleIdleCapsule = () => {
     setIdleCapsule((prev) => {
       const next = !prev;
@@ -174,11 +257,30 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     onClose?.();
   };
 
-  // ── Caption determination ──
-  const focusClock = focus?.remaining ? `${Math.floor(focus.remaining / 60)}:${String(focus.remaining % 60).padStart(2, "0")}` : "";
+  // ── Live clocks (ticked locally between polls) ──
+  const since = (at: number) => Math.max(0, (now - at) / 1000);
+  const focusLeft = focus?.active ? Math.max(0, Math.round(focus.remaining - since(focus.at))) : 0;
+  const focusClock = focus?.active ? clock(focusLeft) : "";
+  const musicDur = music?.duration_ms ?? 0;
+  const musicPos = music && musicDur ? Math.min(musicDur, (music.progress_ms ?? 0) + (music.playing ? since(music.at) * 1000 : 0)) : 0;
+  const meetingElapsed = meeting?.active ? Math.round(meeting.elapsed_seconds + since(meeting.at)) : 0;
+  const failing = health ? health.checks.filter((c) => !c.ok) : [];
+
+  const activities: Activity[] = [];
+  if (approval) activities.push({ kind: "approval" });
+  if (orbState !== "idle") activities.push({ kind: "voice" });
+  if (meeting?.active) activities.push({ kind: "meeting", elapsed: meetingElapsed });
+  if (focus?.active)
+    activities.push({ kind: "focus", remaining: focusLeft, phase: focus.phase, frac: focusTotal.total ? 1 - focusLeft / focusTotal.total : 0 });
+  if (music?.playing) activities.push({ kind: "music", frac: musicDur ? musicPos / musicDur : 0 });
+  if (sentryActive) activities.push({ kind: "sentry" });
+  if (gitChanges > 0) activities.push({ kind: "git", changes: gitChanges });
+  const topActivity = activities[0];
+  const hasChips = !!(meeting?.active || focus?.active || music?.playing || gitChanges > 0 || failing.length > 0);
 
   const caption =
     reply ??
+    peek ??
     (orbState === "listening"
       ? `Listening, ${honorific}…`
       : orbState === "processing"
@@ -187,7 +289,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       ? latestTranscript
       : music?.playing
       ? `♪ ${music.song} — ${music.artist}`
-      : approval && !approvalFolded
+      : approval
       ? "Something needs your approval."
       : greeting(honorific));
 
@@ -199,17 +301,17 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   }, [caption]);
 
   // ── Mode / view resolution ──
-  const live = orbState !== "idle" || recentCaption || !!focus?.active || !!music?.playing || finished;
-  const showApproval = !!approval && !approvalFolded;
+  const live = orbState !== "idle" || recentCaption || !!peek || !!focus?.active || !!music?.playing || !!meeting?.active || finished;
+  const showApproval = !!approval && approvalCard === approval.summary;
   const mode: Mode = open || showApproval ? "expanded" : hovered || live || approval ? "compact" : "hidden";
-  const view: View = approval && (showApproval || open) ? "approval" : "overview";
+  const view: View = approval && (showApproval || open) ? "approval" : healthOpen && failing.length ? "health" : "overview";
 
   // Flexible width: wraps content snugly instead of a rigid 288px box
-  const isCapsule = idleCapsule && mode === "compact" && !hovered && orbState === "idle" && !recentCaption && !music?.playing && !approval && !focus?.active;
-  const hasActivity = orbState !== "idle" || !!focus?.active || sentryActive || !!approval;
+  const isCapsule =
+    idleCapsule && mode === "compact" && !hovered && orbState === "idle" && !recentCaption && !peek && !music?.playing && !approval && !focus?.active && !meeting?.active;
   const compactWidth = isCapsule
     ? 52
-    : Math.max(160, Math.min(460, measuredTextWidth + 48 + (hasActivity ? 26 : 0) + 36));
+    : Math.max(160, Math.min(460, measuredTextWidth + 48 + (topActivity ? ACTIVITY_W[topActivity.kind] + 8 : 0) + (failing.length ? 12 : 0) + 36));
   const compactRadius = isCapsule ? 16 : 14;
 
   const size =
@@ -245,18 +347,59 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     : "idle";
 
   // ── Background polling ──
+  const applyFocus = useCallback((f: Omit<FocusState, "at"> | null) => {
+    if (!f || typeof f.remaining !== "number") return;
+    setFocus({ ...f, at: Date.now() });
+    // The API gives only what's left, so the longest we've seen this phase stands in for its length
+    setFocusTotal((prev) => (prev.phase !== f.phase || f.remaining > prev.total ? { phase: f.phase, total: f.remaining } : prev));
+  }, []);
+
   useEffect(() => {
     const poll = async () => {
       const get = (u: string) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      const [f, s, a] = await Promise.all([get("/api/focus/status"), get("/api/spotify/now_playing"), get("/api/acoustic/status")]);
-      if (f) setFocus(f);
-      setMusic(s && s.song && s.playing ? s : null);
+      const [f, s, a, m] = await Promise.all([get("/api/focus/status"), get("/api/spotify/now_playing"), get("/api/acoustic/status"), get("/api/meeting/status")]);
+      const at = Date.now();
+      applyFocus(f);
+      setMusic(s && s.song ? { ...s, at } : null);
       if (a) setEarOn(!!a.active);
+      setMeeting(m && typeof m.active === "boolean" ? { ...m, at } : null);
+      setNow(at);
     };
     poll();
     const id = window.setInterval(poll, 6000);
     return () => window.clearInterval(id);
+  }, [applyFocus]);
+
+  // Slower checks: house health (pill hidden if the endpoint doesn't exist) and uncommitted JARVIS changes
+  useEffect(() => {
+    const poll = async () => {
+      const [h, g] = await Promise.all([
+        fetch("/api/health")
+          .then((r) => (r.status === 404 ? null : r.json()))
+          .catch(() => undefined),
+        fetch("/api/developer/git_status")
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+      ]);
+      if (h === null) setHealth(null);
+      else if (h && Array.isArray(h.checks)) setHealth(h);
+      if (g && typeof g.status === "string") {
+        const n = /\((\d+) changed files?\)/.exec(g.status);
+        setGitChanges(n ? Number(n[1]) : 0);
+      }
+    };
+    poll();
+    const id = window.setInterval(poll, 30_000);
+    return () => window.clearInterval(id);
   }, []);
+
+  // One-second tick while a clock is running
+  const ticking = !!(music?.playing || meeting?.active || focus?.active);
+  useEffect(() => {
+    if (!ticking) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [ticking]);
 
   // ── New caption peeks for a few seconds ──
   useEffect(() => {
@@ -286,25 +429,74 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     return () => window.clearTimeout(id);
   }, [orbState, latestTranscript]);
 
-  // ── A new approval always opens its card ──
+  // ── Desktop butler: steps out onto the desktop to fetch you, hops back after ~6 s ──
+  const butlerCtx = useRef({ enabled: desktopButler, accent, open, approval: approval?.summary ?? null });
   useEffect(() => {
-    if (approval) setApprovalFolded(false);
+    butlerCtx.current = { enabled: desktopButler, accent, open, approval: approval?.summary ?? null };
+  });
+  const stepOut = useCallback(
+    (reason: string) => {
+      const api = window.pywebview?.api;
+      const b = butlerCtx.current;
+      if (!standalone || !b.enabled || b.open || !api?.butler_out) return false;
+      api.butler_out(reason, b.accent);
+      setButlerOut(true);
+      return true;
+    },
+    [standalone]
+  );
+  const butlerBack = useCallback(() => {
+    setButlerOut(false);
+    // Back without being clicked: open the card he went out about
+    setApprovalCard(butlerCtx.current.approval);
+  }, []);
+  useEffect(() => {
+    window.__alfredNotch = { open: () => setOpen(true), butlerBack };
+    return () => {
+      delete window.__alfredNotch;
+    };
+  }, [butlerBack]);
+  // Opening the notch calls him home; never leave the notch empty if Python doesn't answer
+  useEffect(() => {
+    if (!butlerOut) return;
+    if (mode === "expanded") window.pywebview?.api?.butler_home?.();
+    const id = window.setTimeout(butlerBack, 10_000);
+    return () => window.clearTimeout(id);
+  }, [butlerOut, mode, butlerBack]);
+
+  // ── A new approval opens its card, or sends the butler out to fetch you first ──
+  useEffect(() => {
+    if (!approval) return;
+    setApprovalCard(stepOut("approval") ? null : approval.summary);
   }, [approval?.summary]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // ── Reminders and sentry alerts peek in the notch (and the butler steps out) ──
+  useEffect(() => {
+    if (!alert) return;
+    setPeek(alert.text);
+    stepOut(alert.kind);
+    const id = window.setTimeout(() => setPeek(null), 7000);
+    return () => window.clearTimeout(id);
+  }, [alert?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── Close: Esc, click outside, window blur (desktop) ──
-  const fold = useCallback(() => {
+  const close = useCallback(() => {
     setOpen(false);
-    if (approval) setApprovalFolded(true);
-  }, [approval]);
+    setHealthOpen(false);
+  }, []);
+  const fold = useCallback(() => {
+    close();
+    setApprovalCard(null);
+  }, [close]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") fold();
       if (e.ctrlKey && e.altKey && e.key.toLowerCase() === "a") setOpen((o) => !o);
     };
     const onDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) close();
     };
-    const onBlur = () => standalone && setOpen(false);
+    const onBlur = () => standalone && close();
     window.addEventListener("keydown", onKey);
     window.addEventListener("pointerdown", onDown);
     window.addEventListener("blur", onBlur);
@@ -313,7 +505,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("blur", onBlur);
     };
-  }, [fold, standalone]);
+  }, [fold, close, standalone]);
 
   // ── Desktop window: report the island's live shape so the window can clip to it ──
   useEffect(() => {
@@ -347,7 +539,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       setHovered(false);
       if (hoverOpened.current) {
         hoverOpened.current = false;
-        setOpen(false);
+        close();
       }
     }, openOnHover ? 650 : 550);
   };
@@ -465,7 +657,13 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               <p className="flex-1 min-w-0 truncate text-[12px] tracking-tight" style={{ color: "var(--dim)" }}>
                 {caption}
               </p>
-              <CompactActivity orbState={orbState} accent={accent} approval={!!approval} focusClock={focus?.active ? focusClock : ""} sentry={sentryActive} />
+              {topActivity && <CompactActivity activity={topActivity} orbState={orbState} accent={accent} />}
+              {failing.length > 0 && (
+                <span
+                  className="w-[6px] h-[6px] rounded-full bg-amber-400 shrink-0"
+                  title={`${failing.length} health issue${failing.length === 1 ? "" : "s"}`}
+                />
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -487,7 +685,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>{persona.display_name}</span>
                 <span className="text-[10px] uppercase tracking-[.14em]" style={{ color: accent }}>{mood === "talking" ? "speaking" : mood}</span>
                 <div className="ml-auto flex items-center gap-1.5">
-                  {focus?.active && <span className="text-[10.5px] tabular-nums text-amber-300">⏱ {focusClock}</span>}
                   {sentryActive && <span className="text-[10.5px] text-rose-300">⛨</span>}
                   {PERSONAS.map((p) => (
                     <button
@@ -520,6 +717,22 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   >
                     {openOnHover ? "◉" : "○"}
                   </button>
+                  {standalone && (
+                    <button
+                      className={`round ml-1 ${desktopButler ? "!border-amber-200/40" : "grayscale opacity-50"}`}
+                      title={
+                        desktopButler
+                          ? "The butler steps out onto the desktop for approvals and alerts (click to keep him in)"
+                          : "The butler stays in the notch (click to let him step out for approvals and alerts)"
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleDesktopButler();
+                      }}
+                    >
+                      🎩
+                    </button>
+                  )}
                   <button
                     className="round ml-1 hover:!text-rose-400 hover:!border-rose-400/40"
                     title="Remove / Hide Notch"
@@ -534,7 +747,56 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 </div>
               </div>
 
-              <p className="text-[12.5px] leading-[17px] line-clamp-2 min-h-[34px]" style={{ color: "var(--ink)" }}>{caption}</p>
+              {hasChips ? (
+                <>
+                  <p className="text-[12.5px] leading-[17px] truncate" style={{ color: "var(--ink)" }}>{caption}</p>
+                  <div className="flex items-center gap-1.5 h-[22px] -mt-0.5 overflow-hidden">
+                    {meeting?.active && (
+                      <span className="chip" title={meeting.title ? `Recording: ${meeting.title}` : "Meeting notes are recording"}>
+                        <span className="rec w-[7px] h-[7px] rounded-full bg-rose-500" />
+                        <span className="tabular-nums text-rose-200">{clock(meetingElapsed)}</span>
+                      </span>
+                    )}
+                    {focus?.active && (
+                      <span className="chip" title={`Focus — ${focus.phase}`}>
+                        <FocusRing frac={focusTotal.total ? 1 - focusLeft / focusTotal.total : 0} color={focus.phase === "focus" ? "#fcd34d" : "#86efac"} />
+                        <span className="tabular-nums text-amber-200">{focusClock}</span>
+                      </span>
+                    )}
+                    {music?.playing && (
+                      <span className="chip min-w-0" title={`${music.song} — ${music.artist}`}>
+                        <span style={{ color: accent }}>♪</span>
+                        <span className="truncate max-w-[130px]">{music.song}</span>
+                        {musicDur > 0 && (
+                          <>
+                            <ProgressLine frac={musicPos / musicDur} color={accent} width={46} />
+                            <span className="tabular-nums" style={{ color: "var(--dim3)" }}>{clock(musicPos / 1000)}</span>
+                          </>
+                        )}
+                      </span>
+                    )}
+                    {gitChanges > 0 && (
+                      <span className="chip" title={`${gitChanges} uncommitted change${gitChanges === 1 ? "" : "s"} in JARVIS`} style={{ fontFamily: '"Cascadia Mono", Consolas, monospace' }}>
+                        ± {gitChanges}
+                      </span>
+                    )}
+                    {failing.length > 0 && (
+                      <button
+                        className="chip !text-amber-200 !border-amber-300/40 ml-auto"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setHealthOpen(true);
+                        }}
+                      >
+                        <span className="w-[6px] h-[6px] rounded-full bg-amber-400" />
+                        {failing.length} issue{failing.length === 1 ? "" : "s"}
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="text-[12.5px] leading-[17px] line-clamp-2 min-h-[34px]" style={{ color: "var(--ink)" }}>{caption}</p>
+              )}
 
               <form onSubmit={send} className="flex items-center gap-1.5">
                 <input
@@ -574,6 +836,36 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   {busy === "debrief" ? "Preparing…" : "🌙 Debrief"}
                 </button>
               </div>
+            </div>
+          </div>
+
+          {/* ── Expanded: health issues ── */}
+          <div className={`view ${mode === "expanded" && view === "health" ? "on" : ""}`}>
+            <div className="h-full flex flex-col gap-2 pl-[140px] pr-4 pt-3 pb-3">
+              <div className="flex items-center gap-2 h-5">
+                <button className="round" title="Back" onClick={(e) => { e.stopPropagation(); setHealthOpen(false); }}>‹</button>
+                <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>House checks</span>
+                <span className="text-[10px] uppercase tracking-[.14em] text-amber-300">
+                  {failing.length} issue{failing.length === 1 ? "" : "s"}
+                </span>
+                <button className="round ml-auto" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}>⌃</button>
+              </div>
+              <ul className="flex-1 min-h-0 overflow-auto flex flex-col gap-1.5 pr-1">
+                {failing.map((c) => (
+                  <li key={c.id} className="rounded-xl px-3 py-1.5" style={{ background: "var(--card)", border: "1px solid rgba(255,255,255,.08)" }}>
+                    <p className="text-[12px] leading-4 truncate">
+                      <span className="inline-block w-[6px] h-[6px] rounded-full bg-amber-400 mr-1.5 align-middle" />
+                      <span className="font-semibold" style={{ color: "var(--ink)" }}>{c.label}</span>
+                      {c.detail && <span style={{ color: "var(--dim)" }}> — {c.detail}</span>}
+                    </p>
+                    {c.fix && (
+                      <p className="text-[11px] leading-4 truncate pl-3" style={{ color: accent }} title={c.fix}>
+                        → {c.fix}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
             </div>
           </div>
 
@@ -647,7 +939,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             height: BOT_CANVAS,
             transformOrigin: "50% 50%",
             transform: `translate(${spot.cx - BOT_CANVAS / 2}px, ${spot.cy - BOT_CANVAS / 2}px) scale(${botScale})`,
-            opacity: mode === "hidden" ? 0 : 1,
+            opacity: mode === "hidden" || butlerOut ? 0 : 1,
             transition: `transform .55s ${SPRING}, opacity .25s ease`,
           }}
           onClick={(e) => e.stopPropagation()}
@@ -659,26 +951,79 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   );
 };
 
-const CompactActivity: React.FC<{ orbState: OrbState; accent: string; approval: boolean; focusClock: string; sentry: boolean }> = ({
-  orbState,
-  accent,
-  approval,
-  focusClock,
-  sentry,
-}) => {
-  if (approval) return <span className="text-[10.5px] font-semibold text-amber-300">Approve?</span>;
-  if (orbState === "speaking" || orbState === "listening")
-    return (
-      <span className="eq flex items-center gap-[2.5px]">
-        {[0, 1, 2, 3].map((i) => (
-          <i key={i} style={{ background: orbState === "listening" ? "#38bdf8" : accent, animationDelay: `${i * 0.13}s` }} />
-        ))}
-      </span>
-    );
-  if (orbState === "processing") return <span className="w-3 h-3 rounded-full border-[1.5px] animate-spin" style={{ borderColor: accent, borderTopColor: "transparent" }} />;
-  if (focusClock) return <span className="text-[10.5px] tabular-nums text-amber-300">{focusClock}</span>;
-  if (sentry) return <span className="text-[10.5px] text-rose-300">⛨</span>;
-  return null;
+// A thin hand-inked progress line (Spotify)
+const ProgressLine: React.FC<{ frac: number; color: string; width: number }> = ({ frac, color, width }) => (
+  <svg width={width} height={6} viewBox={`0 0 ${width} 6`} className="shrink-0" aria-hidden>
+    <path d={`M1.5 3.2 Q ${width / 2} 2.4 ${width - 1.5} 3`} stroke="rgba(255,255,255,.18)" strokeWidth={2} strokeLinecap="round" fill="none" />
+    <path
+      d={`M1.5 3.2 Q ${width / 2} 2.4 ${width - 1.5} 3`}
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      fill="none"
+      pathLength={1}
+      strokeDasharray={`${Math.max(0.001, Math.min(1, frac))} 1`}
+    />
+  </svg>
+);
+
+// Focus-timer ring: fills as the phase runs down
+const FocusRing: React.FC<{ frac: number; color: string; size?: number }> = ({ frac, color, size = 13 }) => (
+  <svg width={size} height={size} viewBox="0 0 14 14" className="shrink-0 -rotate-90" aria-hidden>
+    <circle cx={7} cy={7} r={5.2} stroke="rgba(255,255,255,.16)" strokeWidth={2} fill="none" />
+    <circle
+      cx={7}
+      cy={7}
+      r={5.2}
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      fill="none"
+      pathLength={1}
+      strokeDasharray={`${Math.max(0.001, Math.min(1, frac))} 1`}
+    />
+  </svg>
+);
+
+const CompactActivity: React.FC<{ activity: Activity; orbState: OrbState; accent: string }> = ({ activity, orbState, accent }) => {
+  switch (activity.kind) {
+    case "approval":
+      return <span className="text-[10.5px] font-semibold text-amber-300 shrink-0">Approve?</span>;
+    case "voice":
+      if (orbState === "processing")
+        return <span className="w-3 h-3 rounded-full border-[1.5px] animate-spin shrink-0" style={{ borderColor: accent, borderTopColor: "transparent" }} />;
+      return (
+        <span className="eq flex items-center gap-[2.5px] shrink-0">
+          {[0, 1, 2, 3].map((i) => (
+            <i key={i} style={{ background: orbState === "listening" ? "#38bdf8" : accent, animationDelay: `${i * 0.13}s` }} />
+          ))}
+        </span>
+      );
+    case "meeting":
+      return (
+        <span className="flex items-center gap-1.5 shrink-0" title="Meeting notes are recording">
+          <span className="rec w-[7px] h-[7px] rounded-full bg-rose-500" />
+          <span className="text-[10.5px] tabular-nums text-rose-200">{clock(activity.elapsed)}</span>
+        </span>
+      );
+    case "focus":
+      return (
+        <span className="flex items-center gap-1.5 shrink-0" title={`Focus — ${activity.phase}`}>
+          <FocusRing frac={activity.frac} color={activity.phase === "focus" ? "#fcd34d" : "#86efac"} />
+          <span className="text-[10.5px] tabular-nums text-amber-300">{clock(activity.remaining)}</span>
+        </span>
+      );
+    case "music":
+      return <ProgressLine frac={activity.frac} color={accent} width={40} />;
+    case "sentry":
+      return <span className="text-[10.5px] text-rose-300 shrink-0">⛨</span>;
+    case "git":
+      return (
+        <span className="text-[10.5px] shrink-0" style={{ color: "var(--dim)", fontFamily: '"Cascadia Mono", Consolas, monospace' }} title="Uncommitted changes in JARVIS">
+          ±{activity.changes}
+        </span>
+      );
+  }
 };
 
 export default DynamicIsland;
