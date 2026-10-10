@@ -25,6 +25,7 @@ if __name__ == '__main__':
             sys.exit(0)
 
 import json
+import re
 import asyncio
 import threading
 import time
@@ -1375,24 +1376,40 @@ def _get_cached_procs():
         _proc_cache["ts"] = now
     return _proc_cache["data"]
 
+_NOW_PLAYING_RE = re.compile(
+    r"^(?:(?P<status>Playing|Paused|Currently playing|Now playing):\s*)?(?P<song>.+?) by (?P<artist>.+?)"
+    r"(?: \(from (?P<album>.*?)\))?(?: \[(?P<pm>\d+):(?P<ps>\d{2})/(?P<dm>\d+):(?P<ds>\d{2})\])?\s*$"
+)
+
+
+def _parse_now_playing(result: str) -> dict:
+    """Turns core_tools.get_now_playing()'s sentence into the HUD's now-playing dict."""
+    lowered = result.lower()
+    if "not playing" in lowered or "error" in lowered or "no active" in lowered or "failed" in lowered or " by " not in result:
+        return {"playing": False}
+    m = _NOW_PLAYING_RE.match(result.strip())
+    if not m:
+        return {"playing": False}
+    out = {
+        "song": m["song"].strip().strip('"').strip("'"),
+        "artist": m["artist"].strip() or "Unknown",
+        "playing": m["status"] != "Paused",
+    }
+    if m["album"]:
+        out["album"] = m["album"]
+    if m["pm"] is not None:
+        # get_now_playing reports whole seconds, so these are second-accurate
+        out["progress_ms"] = (int(m["pm"]) * 60 + int(m["ps"])) * 1000
+        out["duration_ms"] = (int(m["dm"]) * 60 + int(m["ds"])) * 1000
+    return out
+
+
 @app.get('/api/spotify/now_playing')
 async def api_spotify_now_playing():
-    """Returns what is currently playing on Spotify."""
+    """Returns what is currently playing on Spotify (with progress_ms/duration_ms when known)."""
     try:
         from tools.core_tools import get_now_playing
-        result = get_now_playing()
-        if "not playing" in result.lower() or "error" in result.lower() or "no active" in result.lower():
-            return JSONResponse({"playing": False})
-        # Parse the result string
-        parts = result.split(" by ")
-        song = parts[0].replace("Currently playing: ", "").replace("Now playing: ", "").strip().strip('"').strip("'")
-        artist = parts[1].strip() if len(parts) > 1 else "Unknown"
-        # Clean up artist (remove trailing album info)
-        if " from " in artist:
-            artist = artist.split(" from ")[0].strip()
-        if " on " in artist:
-            artist = artist.split(" on ")[0].strip()
-        return JSONResponse({"song": song, "artist": artist, "playing": True})
+        return JSONResponse(_parse_now_playing(await asyncio.to_thread(get_now_playing)))
     except Exception as e:
         return JSONResponse({"playing": False, "error": str(e)})
 

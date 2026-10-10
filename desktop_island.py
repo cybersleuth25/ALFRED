@@ -7,12 +7,20 @@ region, so only the island is visible and clickable — everything else passes t
 to the apps underneath. While hidden, only an invisible 240px wake strip on the top
 edge remains; hover it and the island peeks out.
 
+When something needs you (an approval, a reminder, a sentry alert) the little butler can
+step out of the notch onto the desktop and hop back after a few seconds or when the notch
+opens. A second pywebview window (?mode=mascot) renders him off-screen and streams his frames
+to a per-pixel-alpha layered window sized to him, so only the butler himself is visible.
+
 Usage:
     python desktop_island.py                 # uses / starts the Alfred backend on :8000
     python desktop_island.py --url URL       # point at another server (e.g. Vite dev)
 """
 import argparse
+import base64
 import ctypes
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -26,6 +34,7 @@ import requests
 BACKEND = "http://127.0.0.1:8000"
 PANEL_W, PANEL_H = 720, 320
 STRIP_W, STRIP_H = 240, 4
+MASCOT_CSS = 120  # the desktop butler renderer, in CSS px (the drawn body is ~60% of it)
 
 user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 gdi32 = ctypes.windll.gdi32 if sys.platform == "win32" else None
@@ -38,6 +47,7 @@ LWA_ALPHA = 0x2
 HWND_TOPMOST = -1
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+WS_EX_NOACTIVATE = 0x08000000
 
 if user32:
     user32.GetDpiForWindow.argtypes = [wintypes.HWND]
@@ -48,6 +58,8 @@ if user32:
     user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
     gdi32.CreateRectRgn.restype = wintypes.HRGN
     gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     user32.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN]
     user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
@@ -101,10 +113,22 @@ class NotchApi:
         self._alpha = None
         self._last_shape = None
         self._monitor = None
+        self._butler = None  # DesktopButler, the second window
 
     def close(self):
+        if self._butler:
+            self._butler.destroy()
         if self._window:
             self._window.destroy()
+
+    # ── desktop butler (called from the notch page) ──
+    def butler_out(self, reason="", accent=""):
+        if self._butler and self._hwnd and hasattr(self, "_mon_rect"):
+            self._butler.step_out(str(reason), str(accent))
+
+    def butler_home(self):
+        if self._butler:
+            self._butler.go_home()
 
 
     # ── window setup (on "shown", and lazily from set_shape if that didn't happen) ──
@@ -215,6 +239,351 @@ class NotchApi:
         self._set_alpha(255)
 
 
+def _ease_out(p):
+    return 1 - (1 - p) ** 3
+
+
+# ── a bare Win32 per-pixel-alpha window for the desktop butler ──
+WS_POPUP = 0x80000000
+WS_EX_TOPMOST = 0x00000008
+WM_DESTROY = 0x0002
+WM_SETCURSOR = 0x0020
+WM_MOUSEACTIVATE = 0x0021
+WM_LBUTTONUP = 0x0202
+MA_NOACTIVATE = 3
+IDC_HAND = 32649
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+SWP_NOSIZE = 0x0001
+ULW_ALPHA = 0x2
+WS_EX_TRANSPARENT = 0x00000020
+
+if user32:
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH), ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HICON)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+    class BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte), ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.LoadCursorW.restype = wintypes.HANDLE
+    user32.SetCursor.argtypes = [wintypes.HANDLE]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.UpdateLayeredWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.c_void_p, ctypes.POINTER(wintypes.SIZE), wintypes.HDC,
+                                           ctypes.POINTER(wintypes.POINT), wintypes.COLORREF, ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+class SpriteWindow:
+    """A topmost, never-activating window painted with UpdateLayeredWindow: truly per-pixel
+    transparent, and clicks on fully transparent pixels fall through to whatever is below.
+    (WebView2 can't do this — window regions and colour keys leave a dark fill.)"""
+
+    def __init__(self, on_click):
+        self.hwnd = None
+        self._on_click = on_click
+        self._ready = threading.Event()
+        self._proc = WNDPROC(self._wndproc)  # keep a reference so it isn't collected
+        threading.Thread(target=self._run, daemon=True).start()
+        self._ready.wait(3)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE
+        if msg == WM_SETCURSOR:
+            user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(IDC_HAND)))
+            return 1
+        if msg == WM_LBUTTONUP:
+            threading.Thread(target=self._on_click, daemon=True).start()
+            return 0
+        if msg == WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _run(self):
+        try:
+            hinst = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = "AlfredDesktopButler"
+            user32.RegisterClassExW(ctypes.byref(wc))
+            ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            self.hwnd = user32.CreateWindowExW(ex, wc.lpszClassName, "Alfred Butler", WS_POPUP, -4000, -4000, 1, 1, None, None, hinst, None)
+        finally:
+            self._ready.set()
+        msg = wintypes.MSG()
+        while self.hwnd and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def paint(self, bgra, w, h):
+        """bgra: premultiplied, top-down rows."""
+        screen = user32.GetDC(None)
+        mem = gdi32.CreateCompatibleDC(screen)
+        bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        try:
+            if not bmp or not bits.value:
+                return
+            ctypes.memmove(bits, bgra, min(len(bgra), w * h * 4))
+            old = gdi32.SelectObject(mem, bmp)
+            blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, per-pixel AC_SRC_ALPHA
+            user32.UpdateLayeredWindow(self.hwnd, screen, None, ctypes.byref(wintypes.SIZE(w, h)), mem,
+                                       ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(blend), ULW_ALPHA)
+            gdi32.SelectObject(mem, old)
+        finally:
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem)
+            user32.ReleaseDC(None, screen)
+
+    def move(self, x, y):
+        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+
+    def hide(self):
+        user32.ShowWindow(self.hwnd, SW_HIDE)
+
+    def destroy(self):
+        if self.hwnd:
+            user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE → DefWindowProc destroys it
+            self.hwnd = None
+
+
+class MascotApi:
+    """Exposed to the mascot page as window.pywebview.api."""
+
+    def __init__(self, butler):
+        self._butler = butler
+
+    def frame(self, bgra_b64, w, h):
+        self._butler.frame(bgra_b64, w, h)
+
+
+class DesktopButler:
+    """The butler stepping out of the notch onto the desktop and hopping back.
+
+    The ?mode=mascot pywebview window only renders him (parked off-screen, alpha 1 so WebView2
+    keeps painting) and streams his frames here; they're shown in a SpriteWindow sized exactly
+    to the canvas, so the desktop shows around him and clicks beside him fall through."""
+
+    OUT_FOR = 6.0  # seconds on the desktop before he hops back on his own
+
+    def __init__(self, notch):
+        self._notch = notch
+        self._window = None  # the renderer (pywebview)
+        self._sprite = None
+        self._hwnd = None  # the sprite's window
+        self._px = MASCOT_CSS
+        self._pos = None  # current top-left, physical px; None while parked
+        self._state = "parked"  # parked | out | home
+        self._gen = 0  # bumped by every new flight so a stale one stops
+        self._lock = threading.Lock()
+        self._frames = 0
+
+    # ── window setup ──
+    def attach(self):
+        """Renderer window shown: park it off-screen, invisible and click-through; make the sprite."""
+        if self._hwnd:
+            return
+        try:
+            hwnd = self._window.native.Handle.ToInt32()
+            ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            ex = (ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) & ~WS_EX_APPWINDOW
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+            # alpha 1, not 0: a fully transparent window counts as occluded and WebView2 stops painting
+            user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
+            self._sprite = SpriteWindow(self.clicked)
+            self._hwnd = self._sprite.hwnd
+        except Exception as e:
+            self._hwnd = None
+            _log(f"butler attach failed: {e!r}")
+
+    def destroy(self):
+        self._hwnd = None
+        if self._sprite:
+            self._sprite.destroy()
+        try:
+            if self._window:
+                self._window.destroy()
+        except Exception:
+            pass
+
+    def _park(self):
+        self._sprite.hide()
+        self._pos = None
+        self._state = "parked"
+
+    def _js(self, code):
+        try:
+            self._window.evaluate_js(code)
+        except Exception as e:
+            _log(f"butler js failed: {e!r}")
+
+    def _notch_js(self, code):
+        try:
+            self._notch._window.evaluate_js(code)
+        except Exception as e:
+            _log(f"notch js failed: {e!r}")
+
+    # ── a frame of him from the page: premultiplied BGRA, base64 ──
+    def frame(self, bgra_b64, w, h):
+        if not self._hwnd or self._state == "parked":
+            return
+        try:
+            data = base64.b64decode(bgra_b64)
+            w, h = int(w), int(h)
+            if len(data) != w * h * 4:
+                return
+            with self._lock:
+                self._px = w
+                self._sprite.paint(data, w, h)
+                self._frames += 1
+        except Exception as e:
+            _log(f"butler frame failed: {e!r}")
+
+    # ── where the butler sits in the notch right now (centre, physical px) ──
+    def _notch_spot(self):
+        n = self._notch
+        r = wintypes.RECT()
+        user32.GetWindowRect(n._hwnd, ctypes.byref(r))
+        s = n._scale
+        if n._last_shape and n._last_shape[5]:  # hidden: the top-centre wake strip
+            return (r.left + r.right) // 2, r.top
+        if r.bottom - r.top > 60 * s:  # expanded: his big spot
+            return r.left + int(70 * s), r.top + int(92 * s)
+        return r.left + int(24 * s), r.top + int(16 * s)
+
+    def _fly(self, gen, start, end, dur, hop):
+        """Hop between two window centres along an arc; False if a newer flight took over."""
+        t0 = time.perf_counter()
+        while True:
+            k = min(1.0, (time.perf_counter() - t0) / dur)
+            e = _ease_out(k)
+            cx = start[0] + (end[0] - start[0]) * e
+            cy = start[1] + (end[1] - start[1]) * e - hop * math.sin(math.pi * k)
+            with self._lock:
+                if gen != self._gen or not self._hwnd:
+                    return False
+                p = self._px
+                self._pos = (int(cx - p / 2), int(cy - p / 2))
+                self._sprite.move(*self._pos)
+            if k >= 1.0:
+                return True
+            time.sleep(1 / 90)
+
+    # ── step out onto the desktop ──
+    def step_out(self, reason, accent):
+        if not self._hwnd:
+            return
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            was = self._state
+            self._state = "out"
+        threading.Thread(target=self._step_out, args=(gen, reason, accent, was), daemon=True).start()
+
+    def _step_out(self, gen, reason, accent, was):
+        try:
+            n = self._notch
+            s = n._scale
+            self._js(f"window.__butler && window.__butler.set({json.dumps(reason)}, {json.dumps(accent)})")
+            if was == "parked" or not self._pos:
+                # wait (briefly) for his first frame so he never appears blank
+                seen = self._frames
+                deadline = time.time() + 0.6
+                while self._frames == seen and time.time() < deadline:
+                    time.sleep(0.02)
+                start = self._notch_spot()
+            else:
+                start = (self._pos[0] + self._px // 2, self._pos[1] + self._px // 2)
+            left, top, right = n._mon_rect
+            end = (min((left + right) // 2 + int(230 * s), right - self._px), top + int(118 * s))
+            if not self._fly(gen, start, end, 0.62, 46 * s):
+                return
+            self._js("window.__butler && window.__butler.land()")
+            # a second little hop once he's down, like stepping off a kerb
+            if not self._fly(gen, end, end, 0.3, 12 * s):
+                return
+            self._js("window.__butler && window.__butler.land()")
+            deadline = time.time() + self.OUT_FOR
+            while time.time() < deadline:
+                time.sleep(0.1)
+                if gen != self._gen:
+                    return
+            self.go_home()
+        except Exception as e:
+            _log(f"butler step out failed: {e!r}")
+
+    # ── hop back into the notch ──
+    def go_home(self):
+        with self._lock:
+            if self._state != "out" or not self._hwnd:
+                return
+            self._gen += 1
+            gen = self._gen
+            self._state = "home"
+        threading.Thread(target=self._go_home, args=(gen,), daemon=True).start()
+
+    def _go_home(self, gen):
+        try:
+            if self._pos:
+                self._js("window.__butler && window.__butler.home()")
+                start = (self._pos[0] + self._px // 2, self._pos[1] + self._px // 2)
+                if not self._fly(gen, start, self._notch_spot(), 0.5, 40 * self._notch._scale):
+                    return
+            with self._lock:
+                if gen != self._gen:
+                    return
+                self._park()
+            self._notch_js("window.__alfredNotch && window.__alfredNotch.butlerBack()")
+        except Exception as e:
+            _log(f"butler go home failed: {e!r}")
+
+    def clicked(self):
+        """Clicking him opens the notch; he hops back into it."""
+        try:
+            user32.SetForegroundWindow(self._notch._hwnd)
+        except Exception:
+            pass
+        self._notch_js("window.__alfredNotch && window.__alfredNotch.open()")
+        self.go_home()
+
+
 def launch_with_pywebview(url):
     import webview
 
@@ -237,6 +606,28 @@ def launch_with_pywebview(url):
     )
     api._window = window
     window.events.shown += api._attach
+
+    butler = DesktopButler(api)
+    butler._window = webview.create_window(
+        "Alfred Butler Renderer",
+        url.replace("mode=island", "mode=mascot"),
+        js_api=MascotApi(butler),
+        width=MASCOT_CSS,
+        height=MASCOT_CSS,
+        x=-4000,
+        y=-4000,
+        min_size=(1, 1),
+        frameless=True,
+        easy_drag=False,
+        on_top=True,
+        resizable=False,
+        focus=False,
+        background_color="#000000",
+        shadow=False,
+    )
+    butler._window.events.shown += butler.attach
+    window.events.closed += butler.destroy
+    api._butler = butler
     webview.start()
 
 

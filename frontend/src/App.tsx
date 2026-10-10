@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import TacticalCore from './components/TacticalCore';
-import ButlerMascot from './components/ButlerMascot';
-import DynamicIsland, { type PendingApproval } from './components/DynamicIsland';
+import ButlerMascot, { DesktopButler } from './components/ButlerMascot';
+import DynamicIsland, { type NotchAlert, type PendingApproval } from './components/DynamicIsland';
 import SentryDashboard, { type TrackedSubject } from './components/SentryDashboard';
 import ResearchViewer from './components/panels/ResearchViewer';
 import FocusPanel from './components/panels/FocusPanel';
@@ -87,7 +87,14 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unknown error';
 }
 
+// The desktop butler's own tiny window (desktop_island.py) renders just him
+const IS_MASCOT = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mode') === 'mascot';
+
 export function App() {
+  return IS_MASCOT ? <DesktopButler /> : <HudApp />;
+}
+
+function HudApp() {
   const [orbState, setOrbState] = useState<AppState>("idle");
   const [activeView, setActiveView] = useState<ViewMode>("cockpit");
   const [alfredStopped, setAlfredStopped] = useState(false);
@@ -143,6 +150,8 @@ export function App() {
   };
 
   const [approval, setApproval] = useState<PendingApproval | null>(null);
+  // Reminders and new sentry incidents: the notch peeks and the butler may step out
+  const [notchAlert, setNotchAlert] = useState<NotchAlert | null>(null);
 
   // Pending risky-tool approval (shown as an Allow / Deny card in the notch)
   useEffect(() => {
@@ -231,6 +240,12 @@ export function App() {
   // SSE Stream
   useEffect(() => {
     const evtSource = new EventSource("/stream");
+    let alertId = 0;
+    let seenIncidents: number | null = null;
+    const raiseAlert = (kind: NotchAlert["kind"], text: string) => {
+      alertId += 1;
+      setNotchAlert({ id: alertId, kind, text });
+    };
     evtSource.onopen = () => setConnected(true);
     evtSource.onerror = () => setConnected(false);
 
@@ -244,7 +259,17 @@ export function App() {
         } else if (data.type === 'halted') {
           setAlfredStopped(data.value === true);
         } else if (data.type === 'sentry') {
-          setSentry(data.value as SentryState);
+          const s = data.value as SentryState;
+          setSentry(s);
+          const incidents = s.unseen_incidents ?? [];
+          if (seenIncidents !== null && incidents.length > seenIncidents) {
+            raiseAlert('sentry', String(incidents[incidents.length - 1] || 'Sentry spotted something.'));
+          }
+          seenIncidents = incidents.length;
+        } else if (data.type === 'reminder' || data.type === 'sentry_alert') {
+          const v = data.value;
+          const text = typeof v === 'string' ? v : v?.text ?? v?.message ?? '';
+          raiseAlert(data.type === 'reminder' ? 'reminder' : 'sentry', String(text || (data.type === 'reminder' ? 'A reminder.' : 'Sentry alert.')));
         } else if (data.type === 'transcript') {
           lineIdRef.current += 1;
           const nowStr = new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -459,6 +484,7 @@ export function App() {
           onSwitchPersona={switchPersona}
           sentryActive={sentry?.active}
           approval={approval}
+          alert={notchAlert}
           standalone={true}
           onClose={() => {
             if (window.pywebview?.api?.close) {
@@ -483,6 +509,7 @@ export function App() {
           onSwitchPersona={switchPersona}
           sentryActive={sentry?.active}
           approval={approval}
+          alert={notchAlert}
           onClose={() => handleToggleIsland(false)}
         />
       )}
