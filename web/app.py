@@ -124,6 +124,136 @@ app.add_middleware(
 async def api_session_token():
     return JSONResponse({"token": SESSION_TOKEN})
 
+
+# ── Health checks ──
+# Each probe returns {"ok", "detail", "fix"}. They read runtime state the engines
+# already hold where possible; the mic probe enumerates devices (never opens a
+# stream) and the camera probe never opens the webcam. Results are cached.
+
+HEALTH_CACHE_TTL = 30.0
+_health_cache = {"at": 0.0, "payload": None}
+_health_lock = threading.Lock()
+_PIP = r"venv\Scripts\python -m pip install"
+
+
+def _installed(module_name: str) -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _probe_memory():
+    mem = sys.modules.get("memory_engine")
+    if mem is not None and getattr(mem, "_st_model", None) is not None:
+        return {"ok": True, "detail": f"Embedding model loaded ({getattr(mem, '_st_model_name', 'sentence-transformers')}).", "fix": None}
+    if _installed("sentence_transformers"):
+        return {"ok": True, "detail": "sentence-transformers installed; model loads on first memory search.", "fix": None}
+    return {"ok": False, "detail": "sentence-transformers is not installed, so memory search is disabled.",
+            "fix": f"{_PIP} sentence-transformers"}
+
+
+def _probe_tts():
+    ve = sys.modules.get("voice_engine")
+    if ve is not None:
+        if getattr(ve, "_kokoro_pipeline", None) is not None:
+            return {"ok": True, "detail": "Kokoro (local neural voice).", "fix": None}
+        if getattr(ve, "KOKORO_AVAILABLE", False):
+            return {"ok": True, "detail": "Kokoro (initialises on first speech).", "fix": None}
+        reason = getattr(ve, "KOKORO_INIT_ERROR", None)
+        return {"ok": True, "detail": "Edge TTS (cloud)" + (f"; Kokoro unavailable: {reason}" if reason else "."), "fix": None}
+    if _installed("kokoro") and _installed("soundfile"):
+        return {"ok": True, "detail": "Kokoro installed; voice engine not loaded yet.", "fix": None}
+    return {"ok": True, "detail": "Edge TTS (cloud); Kokoro not installed.", "fix": None}
+
+
+def _probe_groq():
+    if os.getenv("GROQ_API_KEY"):
+        return {"ok": True, "detail": "GROQ_API_KEY is set.", "fix": None}
+    return {"ok": False, "detail": "GROQ_API_KEY is missing, so the remote brain is offline.",
+            "fix": "Add GROQ_API_KEY=... to the .env file and restart Alfred."}
+
+
+def _probe_calendar():
+    from tools import calendar_tools
+    status = calendar_tools.get_calendar_auth_status()
+    return {"ok": status["ok"], "detail": status["detail"],
+            "fix": None if status["ok"] else calendar_tools.REAUTH_COMMAND}
+
+
+def _probe_telegram():
+    missing = [k for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_ID") if not os.getenv(k)]
+    if not missing:
+        return {"ok": True, "detail": "Bot token and allowed user are set.", "fix": None}
+    return {"ok": False, "detail": f"Missing {', '.join(missing)}.",
+            "fix": f"Add {' and '.join(missing)} to the .env file and restart Alfred."}
+
+
+def _probe_microphone():
+    try:
+        import pyaudio
+    except ImportError:
+        return {"ok": False, "detail": "PyAudio is not installed.", "fix": f"{_PIP} pyaudio"}
+    pa = pyaudio.PyAudio()
+    try:
+        info = pa.get_default_input_device_info()
+        return {"ok": True, "detail": f"Default input: {info.get('name', 'unknown')}.", "fix": None}
+    except (IOError, OSError):
+        return {"ok": False, "detail": "No default input device found.",
+                "fix": "Plug in a microphone or enable one in Windows Sound settings."}
+    finally:
+        pa.terminate()
+
+
+def _probe_camera():
+    sec = sys.modules.get("security_engine")
+    if sec is None or not sec.is_running():
+        return {"ok": True, "detail": "Not in use (security engine is not running).", "fix": None}
+    if getattr(shared, "alfred_halted", False):
+        return {"ok": True, "detail": "Released while Alfred is halted.", "fix": None}
+    if sec.get_latest_frame() is not None:
+        return {"ok": True, "detail": "Webcam streaming.", "fix": None}
+    return {"ok": False, "detail": "Security engine is running but receives no frames from the webcam.",
+            "fix": "Check the webcam is connected and not in use by another app."}
+
+
+HEALTH_CHECKS = [
+    ("memory", "Memory embeddings", _probe_memory),
+    ("tts", "Voice (TTS)", _probe_tts),
+    ("groq", "Groq API key", _probe_groq),
+    ("calendar", "Google Calendar", _probe_calendar),
+    ("telegram", "Telegram", _probe_telegram),
+    ("microphone", "Microphone", _probe_microphone),
+    ("camera", "Camera", _probe_camera),
+]
+
+
+def _run_health_checks() -> dict:
+    checks = []
+    for check_id, label, probe in HEALTH_CHECKS:
+        try:
+            result = probe()
+        except Exception as e:
+            result = {"ok": False, "detail": f"Check failed: {e}", "fix": None}
+        checks.append({"id": check_id, "label": label, "ok": bool(result["ok"]),
+                       "detail": result["detail"], "fix": result.get("fix")})
+    return {"ok": all(c["ok"] for c in checks), "checks": checks}
+
+
+def get_health(force: bool = False) -> dict:
+    with _health_lock:
+        now = time.monotonic()
+        if force or _health_cache["payload"] is None or now - _health_cache["at"] > HEALTH_CACHE_TTL:
+            _health_cache["payload"] = _run_health_checks()
+            _health_cache["at"] = now
+        return _health_cache["payload"]
+
+
+@app.get("/api/health")
+async def api_health():
+    return JSONResponse(await asyncio.to_thread(get_health))
+
 web_dir = os.path.dirname(__file__)
 dist_dir = os.path.abspath(os.path.join(web_dir, '..', 'frontend', 'dist'))
 

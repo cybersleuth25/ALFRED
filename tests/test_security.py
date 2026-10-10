@@ -235,3 +235,84 @@ def test_always_is_refused_for_dangerous_tools(monkeypatch, gated_tool):
     assert core_tools.pending_action_info()["can_always"] is False
     assert core_tools.allow_pending_always() is None
     assert core_tools.has_pending_action()
+
+
+# ── /api/health ──
+
+@pytest.fixture
+def health(web_app, monkeypatch):
+    """Replace every probe with a counting stub so no hardware is touched."""
+    calls = {}
+    results = {}
+
+    def stub(check_id):
+        def probe():
+            calls[check_id] = calls.get(check_id, 0) + 1
+            return results.get(check_id, {"ok": True, "detail": f"{check_id} fine", "fix": None})
+        return probe
+
+    monkeypatch.setattr(web_app, "HEALTH_CHECKS",
+                        [(cid, label, stub(cid)) for cid, label, _ in web_app.HEALTH_CHECKS])
+    monkeypatch.setitem(web_app._health_cache, "payload", None)
+    return types.SimpleNamespace(calls=calls, results=results)
+
+
+def test_health_is_open_and_matches_contract(client, health):
+    res = client.get("/api/health")  # no token: GET is a safe method
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert [c["id"] for c in body["checks"]] == [
+        "memory", "tts", "groq", "calendar", "telegram", "microphone", "camera"]
+    for c in body["checks"]:
+        assert set(c) == {"id", "label", "ok", "detail", "fix"}
+        assert isinstance(c["label"], str) and isinstance(c["detail"], str)
+
+
+def test_health_reports_failure_with_fix(client, health):
+    health.results["calendar"] = {"ok": False, "detail": "Token revoked.",
+                                  "fix": r"venv\Scripts\python google_calendar_auth.py"}
+    body = client.get("/api/health").json()
+    assert body["ok"] is False
+    cal = next(c for c in body["checks"] if c["id"] == "calendar")
+    assert cal["ok"] is False and "google_calendar_auth.py" in cal["fix"]
+
+
+def test_health_probe_exception_becomes_failed_check(client, web_app, health, monkeypatch):
+    def boom():
+        raise RuntimeError("driver exploded")
+    checks = list(web_app.HEALTH_CHECKS)
+    checks[5] = ("microphone", "Microphone", boom)
+    monkeypatch.setattr(web_app, "HEALTH_CHECKS", checks)
+    mic = next(c for c in client.get("/api/health").json()["checks"] if c["id"] == "microphone")
+    assert mic["ok"] is False and "driver exploded" in mic["detail"]
+
+
+def test_health_is_cached(client, web_app, health, monkeypatch):
+    client.get("/api/health")
+    client.get("/api/health")
+    assert health.calls["microphone"] == 1
+    monkeypatch.setitem(web_app._health_cache, "at", 0.0)  # expire the cache
+    client.get("/api/health")
+    assert health.calls["microphone"] == 2
+
+
+def test_health_rejects_unsafe_method_without_token(client, health):
+    assert client.post("/api/health").status_code == 403
+
+
+def test_calendar_revoked_token_reports_reauth(monkeypatch, tmp_path, capsys):
+    from tools import calendar_tools
+    token = tmp_path / "token.json"
+    token.write_text("{}")
+    monkeypatch.setattr(calendar_tools, "TOKEN_PATH", str(token))
+    monkeypatch.setattr(calendar_tools, "_auth_error", None)
+    calendar_tools._record_auth_error(Exception("invalid_grant: Token has been expired or revoked."))
+    assert "google_calendar_auth.py" in capsys.readouterr().out
+
+    status = calendar_tools.get_calendar_auth_status()
+    assert status["ok"] is False and "revoked" in status["detail"]
+    assert calendar_tools._get_service() is None  # no retry against a dead token
+
+    os.utime(token, (1, 1))  # re-auth rewrites token.json, which clears the error
+    assert calendar_tools._known_auth_error() is None

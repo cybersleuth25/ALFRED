@@ -26,9 +26,58 @@ TOKEN_PATH = os.path.join(BASE_DIR, "token.json")
 CREDENTIALS_PATH = os.path.join(BASE_DIR, "credentials.json")
 
 
+REAUTH_COMMAND = r"venv\Scripts\python google_calendar_auth.py"
+
+# Set when Google rejects the refresh token (expired/revoked). Keyed to the
+# token file's mtime so a fresh `google_calendar_auth.py` run clears it without
+# a restart, and so a dead token isn't retried (and re-logged) on every call.
+_auth_error: Optional[str] = None
+_auth_error_mtime: Optional[float] = None
+
+
+def _token_mtime() -> Optional[float]:
+    try:
+        return os.path.getmtime(TOKEN_PATH)
+    except OSError:
+        return None
+
+
+def _known_auth_error() -> Optional[str]:
+    """Returns the remembered auth failure if token.json hasn't changed since."""
+    global _auth_error, _auth_error_mtime
+    if _auth_error is not None and _token_mtime() != _auth_error_mtime:
+        _auth_error = None
+        _auth_error_mtime = None
+    return _auth_error
+
+
+def _record_auth_error(err: Exception) -> None:
+    global _auth_error, _auth_error_mtime
+    msg = str(err)
+    if "invalid_grant" in msg:
+        reason = "Google Calendar token has expired or been revoked"
+    else:
+        reason = f"Google Calendar token refresh failed ({msg[:120]})"
+    _auth_error = reason
+    _auth_error_mtime = _token_mtime()
+    print(f"[Calendar] {reason}. Re-authorise by running: {REAUTH_COMMAND}")
+
+
+def get_calendar_auth_status() -> Dict[str, Any]:
+    """Cheap, offline auth status for health checks (no network calls)."""
+    if not os.path.exists(TOKEN_PATH):
+        return {"ok": False, "detail": "Google Calendar is not linked (no token.json)."}
+    err = _known_auth_error()
+    if err:
+        return {"ok": False, "detail": f"{err}."}
+    if not is_calendar_authenticated():
+        return {"ok": False, "detail": "token.json is unreadable or has no refresh token."}
+    return {"ok": True, "detail": "Google Calendar linked."}
+
+
 def is_calendar_authenticated() -> bool:
     """Returns True if a valid or refreshable token is present."""
-    if not os.path.exists(TOKEN_PATH):
+    if not os.path.exists(TOKEN_PATH) or _known_auth_error():
         return False
     try:
         from google.oauth2.credentials import Credentials
@@ -40,7 +89,7 @@ def is_calendar_authenticated() -> bool:
 
 def _get_service():
     """Builds and returns the Google Calendar API service with automatic token refresh."""
-    if not os.path.exists(TOKEN_PATH):
+    if not os.path.exists(TOKEN_PATH) or _known_auth_error():
         return None
 
     try:
@@ -55,7 +104,7 @@ def _get_service():
                 with open(TOKEN_PATH, 'w', encoding='utf-8') as token_file:
                     token_file.write(creds.to_json())
             except Exception as e:
-                print(f"[Calendar] Failed to refresh token: {e}")
+                _record_auth_error(e)
                 return None
 
         if creds and creds.valid:
@@ -286,7 +335,7 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
     if not service:
         if not os.path.exists(TOKEN_PATH):
             return "Google Calendar is not linked yet. Please run 'python google_calendar_auth.py' to connect your Google & Samsung Calendar."
-        return "Could not connect to Google Calendar. Your session may have expired; please re-run 'python google_calendar_auth.py'."
+        return f"Google Calendar access has expired or been revoked. Please re-run '{REAUTH_COMMAND}'."
 
     try:
         days = int(days)

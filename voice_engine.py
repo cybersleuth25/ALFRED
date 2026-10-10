@@ -66,10 +66,11 @@ def set_persona_voice(voice_name: str, rate: str = None, pitch: str = None):
 # ── Kokoro TTS Configuration ──
 KOKORO_AVAILABLE = False
 _kokoro_pipeline = None
+KOKORO_INIT_ERROR = None  # why Kokoro is unavailable, for /api/health
 KOKORO_VOICE = 'bm_george' # British male voice
 
 def _get_kokoro_pipeline():
-    global _kokoro_pipeline, KOKORO_AVAILABLE
+    global _kokoro_pipeline, KOKORO_AVAILABLE, KOKORO_INIT_ERROR
     if _kokoro_pipeline is not None:
         return _kokoro_pipeline
     try:
@@ -79,7 +80,8 @@ def _get_kokoro_pipeline():
         KOKORO_AVAILABLE = True
         return _kokoro_pipeline
     except Exception as e:
-        print(f"[Voice Engine] Kokoro init note: {e}")
+        print(f"[Voice Engine] Kokoro unavailable, using Edge TTS: {e}")
+        KOKORO_INIT_ERROR = str(e)
         KOKORO_AVAILABLE = False
         return None
 
@@ -87,7 +89,8 @@ try:
     import kokoro
     import soundfile as sf
     KOKORO_AVAILABLE = True
-except Exception:
+except Exception as e:
+    KOKORO_INIT_ERROR = str(e)
     KOKORO_AVAILABLE = False
 
 
@@ -143,12 +146,13 @@ async def _speak_async(text: str):
             await queue.put(None)
             return
 
-        if KOKORO_AVAILABLE:
+        pipeline = _get_kokoro_pipeline() if KOKORO_AVAILABLE else None
+        if pipeline is not None:
             try:
                 for i, chunk in enumerate(chunks):
                     if _stop_flag.is_set(): break
                     # Pass the pre-split sentence chunk to Kokoro so it yields audio immediately
-                    generator = kokoro_pipeline(chunk, voice=KOKORO_VOICE, speed=0.9)
+                    generator = pipeline(chunk, voice=KOKORO_VOICE, speed=0.9)
                     for j, (gs, ps, audio) in enumerate(generator):
                         if _stop_flag.is_set(): break
                         if audio is not None:
