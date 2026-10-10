@@ -171,8 +171,8 @@ def test_stock_and_face_search_routing(mock_router_dependencies):
 
 # ── Table-driven routing pins ──
 # Each row pins the exact tool call(s) a prompt produces today. A few rows
-# document precedence quirks (e.g. the "tab" keyword shortcut winning over the
-# close-tab regex) so a refactor cannot silently reorder the fast paths.
+# document precedence quirks (e.g. "start meeting" launching an app) so a
+# refactor cannot silently reorder the fast paths.
 FAST_PATH_TOOL_CASES = [
     # Calendar (runs before keyword shortcuts)
     ("schedule a meeting with rahul tomorrow at 4 pm",
@@ -183,7 +183,7 @@ FAST_PATH_TOOL_CASES = [
     # Keyword tool shortcuts
     ("what's the weather like", [("check_weather", {})]),
     ("read my journal", [("read_journal", {})]),
-    ("close the youtube tab", [("list_browser_tabs", {})]),  # 'tab' shortcut wins
+    ("close the youtube tab", [("close_browser_tab", {"title": "youtube"})]),
     # App launch / music
     ("open notepad", [("launch_application", {"app_name": "notepad"})]),
     ("start meeting", [("launch_application", {"app_name": "meeting"})]),  # 'start ' prefix wins
@@ -202,7 +202,7 @@ FAST_PATH_TOOL_CASES = [
     ("set a reminder in 5 min to stretch", [("set_dynamic_reminder", {"minutes": 5, "topic": "stretch"})]),
     ("add task finish homework", [("add_reminder", {"task": "finish homework"})]),
     # OS / developer
-    ("take a screenshot", [("check_weather", {})]),  # quirk: 'hot' shortcut matches "screenshot"
+    ("take a screenshot", [("take_screenshot", {})]),
     ("sleep mode", [("sleep_pc", {})]),
     ("cancel shutdown", [("cancel_shutdown", {})]),
     ("git status for all projects", [("git_status_diff", {"repo_path": "all"})]),
@@ -213,7 +213,7 @@ FAST_PATH_TOOL_CASES = [
     ("end meeting", [("meeting_notetaker", {"action": "stop"})]),
     ("change brightness to 40", [("set_brightness", {"level": "40"})]),
     ("disconnect bluetooth", [("toggle_bluetooth", {"action": "disable"})]),
-    ("switch to the github tab", [("list_browser_tabs", {})]),  # 'tab' shortcut wins
+    ("switch to the github tab", [("switch_browser_tab", {"title": "github"})]),
     # OSINT / market / research
     ("check instagram for natgeo", [("fetch_instagram_posts", {"username": "natgeo"})]),
     ("stock forecast tcs", [("forecast_stock", {"symbol": "tcs", "days": 14})]),
