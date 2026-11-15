@@ -153,18 +153,14 @@ def _trigger_acoustic_breach(anomaly_type: str, rms: float, confidence: float):
     try:
         import telegram_notifier
         if telegram_notifier.is_available():
-            caption = (
-                f"🚨 *ACOUSTIC PERIMETER BREACH*\n\n"
-                f"Event: *{readable_type}*\n"
-                f"Decibel Metric (RMS): `{rms:.1f}`\n"
-                f"Confidence: `{confidence*100:.0f}%`\n"
-                f"Time: {timestamp_str}\n"
-                f"Incident: #{inc_id}\n\nPhoto evidence captured."
+            telegram_notifier.notify(
+                "Acoustic Perimeter Breach", "Photo evidence captured." if snapshot_path else "",
+                severity="critical", category="Security",
+                fields={"Event": readable_type, "Level (RMS)": f"{rms:.1f}",
+                        "Confidence": f"{confidence*100:.0f}%", "Time": timestamp_str,
+                        "Incident": f"#{inc_id}"},
+                photo=snapshot_path if snapshot_path and os.path.exists(snapshot_path) else None,
             )
-            if snapshot_path and os.path.exists(snapshot_path):
-                telegram_notifier.send_photo_alert(snapshot_path, caption)
-            else:
-                telegram_notifier.send_alert(caption)
     except Exception as e:
         print(f"[Acoustic Sentry] Telegram alert error: {e}")
 

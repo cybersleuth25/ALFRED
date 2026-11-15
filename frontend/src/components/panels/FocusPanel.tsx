@@ -1,17 +1,8 @@
-import { useState, useEffect } from 'react';
-
-interface FocusState {
-  active: boolean;
-  phase: string;
-  remaining: number;
-  cycle: number;
-  distractions: number;
-  session_id: number | null;
-  session_start: number;
-  daily_goal: number;
-  daily_progress: number;
-  streak: number;
-}
+import { useEffect, useState, type ReactNode } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
+import { Coffee, Lock, LockOpen, Play, Stop } from '@phosphor-icons/react';
+import type { FocusState } from '../../lib/useAlfred';
+import PageHeader from '../../ui/PageHeader';
 
 interface FocusStats {
   total_sessions: number;
@@ -30,349 +21,287 @@ interface HeatmapCell {
 
 interface FocusPanelProps {
   focusState: FocusState | null;
-  lockdown: boolean;
 }
 
-function formatTimer(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+const PHASE_SECONDS: Record<string, number> = { focus: 25 * 60, short_break: 5 * 60, long_break: 15 * 60 };
+const PHASE_LABEL: Record<string, string> = { focus: 'Focus block', short_break: 'Short break', long_break: 'Long break' };
+
+function mmss(sec: number) {
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
 }
 
-function formatElapsed(startTs: number): string {
-  if (!startTs) return '00:00';
-  const elapsed = Math.floor(Date.now() / 1000 - startTs);
-  const h = Math.floor(elapsed / 3600);
-  const m = Math.floor((elapsed % 3600) / 60);
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
+function elapsed(start: number) {
+  if (!start) return '0m';
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - start));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}h ${m}m` : `${m}m`;
 }
 
-// Circular progress ring component
-function TimerRing({ remaining, total, phase }: { remaining: number; total: number; phase: string }) {
-  const size = 110;
-  const strokeWidth = 3;
-  const radius = (size - strokeWidth * 2) / 2;
-  const circumference = radius * 2 * Math.PI;
-  const progress = total > 0 ? remaining / total : 0;
-  const dashOffset = circumference * (1 - progress);
-
-  const phaseColor = phase === 'focus' ? '#ef4444' : phase === 'short_break' ? '#22c55e' : phase === 'long_break' ? '#3b82f6' : '#555';
-
+function Ring({ frac, isBreak, children }: { frac: number; isBreak: boolean; children: ReactNode }) {
+  const size = 360;
+  const r = 168;
+  const c = 2 * Math.PI * r;
+  // 60 minute-ticks around the dial, like a kitchen timer
+  const ticks = Array.from({ length: 60 }, (_, i) => i);
   return (
-    <svg width={size} height={size} className="focus-timer-ring" style={{ transform: 'rotate(-90deg)' }}>
-      {/* Background ring */}
-      <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="rgba(255,255,255,0.04)" strokeWidth={strokeWidth} />
-      {/* Progress ring */}
-      <circle
-        cx={size / 2} cy={size / 2} r={radius} fill="none"
-        stroke={phaseColor}
-        strokeWidth={strokeWidth}
-        strokeDasharray={circumference}
-        strokeDashoffset={dashOffset}
-        strokeLinecap="round"
-        style={{ transition: 'stroke-dashoffset 1s linear', filter: `drop-shadow(0 0 6px ${phaseColor}40)` }}
-      />
-    </svg>
-  );
-}
-
-// Focus Heatmap component
-function FocusHeatmap({ data }: { data: HeatmapCell[] }) {
-  return (
-    <div className="mt-3">
-      <div className="label mb-1.5">Today's Focus</div>
-      <div className="flex gap-[2px]">
-        {data.map((cell) => {
-          let bg = 'rgba(255,255,255,0.03)'; // inactive
-          if (cell.active) {
-            if (cell.distractions === 0) bg = 'rgba(34,197,94,0.5)';       // focused
-            else if (cell.distractions <= 3) bg = 'rgba(255,170,0,0.5)';   // moderate
-            else bg = 'rgba(239,68,68,0.5)';                               // distracted
-          }
+    <div className="core-halo relative mx-auto aspect-square w-full max-w-[360px]">
+      <svg viewBox={`0 0 ${size} ${size}`} className="absolute inset-0 h-full w-full -rotate-90" aria-hidden>
+        {ticks.map((i) => {
+          const a = (i / 60) * Math.PI * 2;
+          const long = i % 5 === 0;
+          const r1 = 150;
+          const r2 = long ? 140 : 145;
           return (
-            <div
-              key={cell.hour}
-              className="flex-1 h-2 rounded-[1px] transition-colors duration-500"
-              style={{ background: bg }}
-              title={`${cell.hour}:00 — ${cell.active ? `${cell.distractions} distractions` : 'no session'}`}
+            <line
+              key={i}
+              x1={180 + Math.cos(a) * r1}
+              y1={180 + Math.sin(a) * r1}
+              x2={180 + Math.cos(a) * r2}
+              y2={180 + Math.sin(a) * r2}
+              stroke={i / 60 < frac ? (isBreak ? 'var(--ok)' : 'var(--accent)') : 'var(--surface-3)'}
+              strokeWidth={long ? 1.6 : 1}
+              strokeLinecap="round"
             />
           );
         })}
-      </div>
-      <div className="flex justify-between mt-0.5">
-        <span className="text-[7px] text-white/15 font-mono">00</span>
-        <span className="text-[7px] text-white/15 font-mono">12</span>
-        <span className="text-[7px] text-white/15 font-mono">23</span>
-      </div>
+        <circle cx="180" cy="180" r={r} fill="none" stroke="var(--surface-3)" strokeWidth="2" />
+        <circle
+          cx="180"
+          cy="180"
+          r={r}
+          fill="none"
+          stroke={isBreak ? 'var(--ok)' : 'var(--accent)'}
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - frac)}
+          style={{ transition: 'stroke-dashoffset 1s linear' }}
+        />
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">{children}</div>
     </div>
   );
 }
 
-export default function FocusPanel({ focusState, lockdown }: FocusPanelProps) {
+export default function FocusPanel({ focusState }: FocusPanelProps) {
+  const reduce = useReducedMotion();
   const [stats, setStats] = useState<FocusStats | null>(null);
-  const [toggling, setToggling] = useState(false);
-  const [camAvailable, setCamAvailable] = useState(false);
-  const [camExpanded, setCamExpanded] = useState(false);
   const [heatmap, setHeatmap] = useState<HeatmapCell[]>([]);
+  const [camAvailable, setCamAvailable] = useState(false);
+  const [lockdown, setLockdown] = useState(false);
+  const [toggling, setToggling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  // Fetch aggregate stats
   useEffect(() => {
-    const fetchStats = async () => {
+    const load = async () => {
       try {
-        const r = await fetch('/api/focus/stats');
-        const d = await r.json();
-        if (d.stats) setStats(d.stats);
+        const [s, h, cam, st] = await Promise.all([
+          fetch('/api/focus/stats').then((r) => r.json()),
+          fetch('/api/focus/heatmap').then((r) => r.json()),
+          fetch('/api/camera/status').then((r) => r.json()),
+          fetch('/api/focus/status').then((r) => r.json()),
+        ]);
+        if (s?.stats) setStats(s.stats);
+        if (h?.heatmap) setHeatmap(h.heatmap);
+        setCamAvailable(cam?.available === true);
+        setLockdown(st?.lockdown === true);
       } catch {
         return;
       }
     };
-    fetchStats();
-    const interval = setInterval(fetchStats, 30000);
-    return () => clearInterval(interval);
-  }, []);
+    load();
+    const id = window.setInterval(load, 30000);
+    return () => window.clearInterval(id);
+    // also right after a session starts or ends, so today's numbers aren't up to 30 s stale
+  }, [focusState?.active]);
 
-  // Check camera availability
-  useEffect(() => {
-    const checkCam = async () => {
-      try {
-        const r = await fetch('/api/camera/status');
-        const d = await r.json();
-        setCamAvailable(d.available === true);
-      } catch { setCamAvailable(false); }
-    };
-    checkCam();
-    const interval = setInterval(checkCam, 15000);
-    return () => clearInterval(interval);
-  }, []);
-
-  // Fetch heatmap data
-  useEffect(() => {
-    const fetchHeatmap = async () => {
-      try {
-        const r = await fetch('/api/focus/heatmap');
-        const d = await r.json();
-        if (d.heatmap) setHeatmap(d.heatmap);
-      } catch {
-        return;
-      }
-    };
-    fetchHeatmap();
-    const interval = setInterval(fetchHeatmap, 60000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const handleToggle = async () => {
+  const toggle = async () => {
     setToggling(true);
+    setError(null);
     try {
-      await fetch('/api/focus/toggle', {
+      const r = await fetch('/api/focus/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'toggle' })
+        body: JSON.stringify({ action: 'toggle' }),
       });
+      if (!r.ok) throw new Error();
     } catch {
-      setToggling(false);
-      return;
+      setError("Couldn't reach the focus engine. Is Alfred running?");
+    } finally {
+      window.setTimeout(() => setToggling(false), 900);
     }
-    setTimeout(() => setToggling(false), 1000);
   };
 
-  const handleBreak = async () => {
+  const takeBreak = () => fetch('/api/focus/break', { method: 'POST' }).catch(() => undefined);
+
+  const toggleLockdown = async () => {
     try {
-      await fetch('/api/focus/break', { method: 'POST' });
+      const r = await fetch('/api/focus/lockdown', { method: 'POST' });
+      const d = await r.json();
+      if (typeof d.lockdown === 'boolean') setLockdown(d.lockdown);
+      else setError(d.error || "Lockdown didn't change.");
     } catch {
-      return;
+      setError("Couldn't reach the focus engine. Is Alfred running?");
     }
   };
 
-  const handleLockdown = async () => {
-    try {
-      await fetch('/api/focus/lockdown', { method: 'POST' });
-    } catch {
-      return;
-    }
-  };
-
-  const isActive = focusState?.active ?? false;
+  const active = focusState?.active ?? false;
   const phase = focusState?.phase ?? 'idle';
   const remaining = focusState?.remaining ?? 0;
   const cycle = focusState?.cycle ?? 0;
   const distractions = focusState?.distractions ?? 0;
-
-  const phaseLabel = phase === 'focus' ? 'FOCUS' : phase === 'short_break' ? 'SHORT BREAK' : phase === 'long_break' ? 'LONG BREAK' : 'STANDBY';
-  const phaseColorClass = phase === 'focus' ? 'text-red-400/80' : phase === 'short_break' ? 'text-emerald-400/80' : phase === 'long_break' ? 'text-blue-400/80' : 'text-white/30';
-
-  const totalForPhase = phase === 'focus' ? 25 * 60 : phase === 'long_break' ? 15 * 60 : phase === 'short_break' ? 5 * 60 : 0;
-
-  const distractionColor = distractions === 0 ? 'text-emerald-400/70' : distractions <= 3 ? 'text-amber-400/70' : 'text-red-400/80';
+  const total = PHASE_SECONDS[phase] ?? 0;
+  const isBreak = phase !== 'focus';
+  const goal = focusState?.daily_goal || 240;
+  const done = focusState?.daily_progress || 0;
 
   return (
-    <div className={`card h-full flex flex-col overflow-hidden relative ${lockdown ? 'focus-lockdown-border' : ''}`}>
+    <div className="h-full max-w-[1300px] overflow-y-auto px-12 py-10">
+      <PageHeader title="Focus" lede="Twenty-five minute blocks with short breaks between them. Every time you drift to something else, it's counted." />
 
-      {/* Header */}
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">
-          <div className={`w-2 h-2 rounded-full ${isActive ? 'bg-red-500 focus-pulse drop-shadow-[0_0_8px_rgba(239,68,68,0.8)]' : 'bg-white/15'}`} />
-          <span className="text-[11px] tracking-[0.25em] text-red-500/80 font-semibold uppercase text-shadow-glow">
-            Focus Mode {focusState?.streak ? <span className="text-amber-400/80 ml-1">🔥 {focusState.streak}</span> : ''}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          {lockdown && (
-            <span className="focus-lockdown-badge drop-shadow-[0_0_5px_rgba(239,68,68,0.5)]">🔒 LOCKED</span>
-          )}
-          <span className={`text-[10px] tracking-[0.25em] font-medium uppercase text-shadow-glow ${phaseColorClass}`}>{phaseLabel}</span>
-        </div>
-      </div>
-
-      {/* Daily Progress Bar */}
-      {focusState?.daily_goal ? (
-        <div className="mb-2">
-          <div className="flex justify-between text-[8px] tracking-[0.15em] text-white/40 mb-1 uppercase">
-            <span>Daily Goal</span>
-            <span>{focusState.daily_progress} / {focusState.daily_goal} MIN</span>
-          </div>
-          <div className="h-1 bg-white/5 rounded-full overflow-hidden">
-            <div 
-              className="h-full bg-emerald-400/60 transition-all duration-1000 ease-out rounded-full"
-              style={{ width: `${Math.min(100, (focusState.daily_progress / focusState.daily_goal) * 100)}%` }}
-            />
-          </div>
-        </div>
-      ) : null}
-
-      {isActive ? (
-        <>
-          {/* Webcam Preview */}
-          {camAvailable && (
-            <div 
-              className={`focus-cam-preview ${camExpanded ? 'focus-cam-expanded' : ''} ${phase === 'focus' ? 'border-red-500/30' : 'border-emerald-400/30'}`}
-              onClick={() => setCamExpanded(!camExpanded)}
-            >
-              <img src="/api/camera/feed" alt="Webcam" className="focus-cam-feed" />
-              <div className="focus-cam-scanline" />
-              <div className="focus-cam-live-dot">
-                <div className="w-1.5 h-1.5 rounded-full bg-red-500 focus-pulse" />
-                <span className="text-[7px] tracking-[0.15em] text-red-400/80 font-mono">LIVE</span>
-              </div>
-            </div>
-          )}
-
-          {/* Timer Ring + Countdown */}
-          <div className="flex-1 flex flex-col items-center justify-center relative">
-            <div className="relative">
-              <TimerRing remaining={remaining} total={totalForPhase} phase={phase} />
-              <div className="absolute inset-0 flex flex-col items-center justify-center" style={{ transform: 'none' }}>
-                <div className="text-[24px] font-extralight text-white/90 font-mono tabular-nums leading-none">
-                  {formatTimer(remaining)}
-                </div>
-                <div className="text-[9px] text-white/25 mt-1 tracking-[0.15em] font-light">
-                  CYCLE {cycle + 1}
+      <div className="grid grid-cols-1 items-start gap-14 lg:grid-cols-[minmax(0,1fr)_340px]">
+        <motion.div initial={reduce ? false : { opacity: 0, scale: 0.98 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}>
+          {active ? (
+            <Ring frac={total ? Math.min(1, Math.max(0, remaining / total)) : 0} isBreak={isBreak}>
+              <div>
+                <p className="text-[14px] text-ink-2">
+                  {PHASE_LABEL[phase] ?? 'Focus'} {phase === 'focus' && <span className="tnum">{cycle + 1}</span>}
+                </p>
+                <p className="tnum mt-1 text-[76px] font-extralight leading-none tracking-[-0.06em] text-ink">{mmss(remaining)}</p>
+                <div className="mt-5 flex justify-center gap-2" aria-label={`${cycle % 4} of 4 blocks before a long break`}>
+                  {[0, 1, 2, 3].map((i) => (
+                    <span key={i} className={`h-1.5 w-6 rounded-full ${i < cycle % 4 ? 'bg-accent' : 'bg-surface-3'}`} />
+                  ))}
                 </div>
               </div>
-            </div>
+            </Ring>
+          ) : (
+            <Ring frac={Math.min(1, done / goal)} isBreak={false}>
+              <div>
+                <p className="text-[14px] text-ink-2">Today so far</p>
+                <p className="tnum mt-1 text-[76px] font-extralight leading-none tracking-[-0.06em] text-ink">{done}</p>
+                <p className="mt-2 text-[14px] text-ink-3">of {goal} minutes</p>
+              </div>
+            </Ring>
+          )}
 
-            {/* Pomodoro dots */}
-            <div className="flex items-center gap-1.5 mt-2">
-              {[0, 1, 2, 3].map(i => (
-                <div key={i} className={`w-2 h-2 rounded-full transition-all duration-500 ${
-                  i < (cycle % 4) ? 'bg-red-400/70 shadow-[0_0_4px_rgba(239,68,68,0.3)]' : 'bg-white/10'
-                }`} />
-              ))}
-            </div>
-          </div>
-
-          {/* Session Stats Row */}
-          <div className="flex justify-between items-center py-1.5 border-t border-white/[0.04] mt-1">
-            <div>
-              <div className="label mb-0.5">Elapsed</div>
-              <div className="value text-[11px] font-mono tabular-nums">{formatElapsed(focusState?.session_start ?? 0)}</div>
-            </div>
-            <div className="text-center">
-              <div className="label mb-0.5">Distractions</div>
-              <div className={`value text-[11px] font-mono tabular-nums ${distractionColor}`}>{distractions}</div>
-            </div>
-            <div className="text-right">
-              <div className="label mb-0.5">Pomodoros</div>
-              <div className="value text-[11px] font-mono tabular-nums">{cycle}</div>
-            </div>
-          </div>
-
-          {/* Controls */}
-          <div className="flex gap-2 mt-1.5">
-            {phase === 'focus' && (
-              <button onClick={handleBreak} className="focus-btn flex-1 text-[9px] tracking-[0.15em] text-emerald-400/60 border-emerald-400/20 hover:border-emerald-400/40 hover:text-emerald-400/90">
-                BREAK
+          <div className="mt-10 flex flex-wrap justify-center gap-2">
+            {active ? (
+              <>
+                {phase === 'focus' && (
+                  <button onClick={takeBreak} className="press inline-flex items-center gap-2 rounded-full border border-line-strong px-4 py-2.5 text-[14px] text-ink hover:bg-surface">
+                    <Coffee size={16} /> Take a break
+                  </button>
+                )}
+                <button
+                  onClick={toggleLockdown}
+                  className={`press inline-flex items-center gap-2 rounded-full border px-4 py-2.5 text-[14px] ${lockdown ? 'border-transparent bg-warn/15 text-warn' : 'border-line-strong text-ink hover:bg-surface'}`}
+                >
+                  {lockdown ? <LockOpen size={16} /> : <Lock size={16} />}
+                  {lockdown ? 'Lift lockdown' : 'Lock distractions'}
+                </button>
+                <button onClick={toggle} disabled={toggling} className="press inline-flex items-center gap-2 rounded-full border border-line-strong px-4 py-2.5 text-[14px] text-ink-2 hover:text-danger disabled:opacity-60">
+                  <Stop size={16} weight="fill" /> End session
+                </button>
+              </>
+            ) : (
+              <button onClick={toggle} disabled={toggling} className="press inline-flex items-center gap-2 rounded-full bg-accent px-6 py-3 text-[15px] font-medium text-accent-ink disabled:opacity-60">
+                <Play size={16} weight="fill" /> {toggling ? 'Starting' : 'Start a focus block'}
               </button>
             )}
-            <button onClick={handleLockdown} className={`focus-btn flex-1 text-[9px] tracking-[0.15em] ${
-              lockdown 
-                ? 'text-amber-400/80 border-amber-400/30 hover:border-amber-400/50' 
-                : 'text-amber-400/40 border-amber-400/15 hover:border-amber-400/30 hover:text-amber-400/70'
-            }`}>
-              {lockdown ? '🔓 UNLOCK' : '🔒 LOCKDOWN'}
-            </button>
-            <button onClick={handleToggle} disabled={toggling} className="focus-btn flex-1 text-[9px] tracking-[0.15em] text-red-400/60 border-red-400/20 hover:border-red-400/40 hover:text-red-400/90">
-              {toggling ? '...' : 'END'}
-            </button>
           </div>
-        </>
-      ) : (
-        <>
-          {/* Inactive — Show Stats + Heatmap + Activate */}
-          <div className="flex-1 flex flex-col justify-center">
-            {stats && stats.total_sessions > 0 ? (
-              <div className="space-y-2.5">
-                <div className="flex justify-between">
-                  <div>
-                    <div className="label mb-0.5">Total Sessions</div>
-                    <div className="value text-[13px] font-mono tabular-nums">{stats.total_sessions}</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="label mb-0.5">Total Hours</div>
-                    <div className="value text-[13px] font-mono tabular-nums">{stats.total_hours}</div>
-                  </div>
-                </div>
-                <div className="flex justify-between">
-                  <div>
-                    <div className="label mb-0.5">Avg Focus</div>
-                    <div className={`value text-[13px] font-mono tabular-nums ${
-                      stats.avg_focus_score >= 80 ? 'text-emerald-400/70' : stats.avg_focus_score >= 50 ? 'text-amber-400/70' : 'text-red-400/70'
-                    }`}>{stats.avg_focus_score}/100</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="label mb-0.5">Pomodoros</div>
-                    <div className="value text-[13px] font-mono tabular-nums">{stats.total_pomodoros}</div>
-                  </div>
-                </div>
-                <div className="flex justify-between">
-                  <div>
-                    <div className="label mb-0.5">Longest Session</div>
-                    <div className="value text-[11px] font-mono tabular-nums">{stats.longest_session_min}m</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="label mb-0.5">Total Distractions</div>
-                    <div className="value text-[11px] font-mono tabular-nums">{stats.total_distractions}</div>
-                  </div>
-                </div>
+          {error && (
+            <p role="alert" className="mt-4 text-center text-[13px] text-danger">
+              {error}
+            </p>
+          )}
+        </motion.div>
 
-                {/* Focus Heatmap */}
-                {heatmap.length > 0 && <FocusHeatmap data={heatmap} />}
+        <div className="flex flex-col gap-8">
+          {active && (
+            <section className="grid grid-cols-3 gap-4">
+              <div>
+                <p className="text-[12px] text-ink-3">Elapsed</p>
+                <p className="tnum mt-1 text-[22px] text-ink">{elapsed(focusState?.session_start ?? 0)}</p>
               </div>
+              <div>
+                <p className="text-[12px] text-ink-3">Drifted</p>
+                <p className={`tnum mt-1 text-[22px] ${distractions === 0 ? 'text-ok' : distractions <= 3 ? 'text-warn' : 'text-danger'}`}>{distractions}</p>
+              </div>
+              <div>
+                <p className="text-[12px] text-ink-3">Blocks</p>
+                <p className="tnum mt-1 text-[22px] text-ink">{cycle}</p>
+              </div>
+            </section>
+          )}
+
+          {active && camAvailable && (
+            <div className="overflow-hidden rounded-[16px] border border-line bg-sunken">
+              <img src="/api/camera/feed" alt="Webcam, used to notice when you look away" className="aspect-video w-full object-cover" />
+            </div>
+          )}
+
+          <section className={active ? 'border-t border-line pt-6' : ''}>
+            <h2 className="text-[15px] font-medium text-ink">Today, hour by hour</h2>
+            {heatmap.length ? (
+              <>
+                <div className="mt-4 grid grid-cols-[repeat(24,minmax(0,1fr))] gap-[3px]">
+                  {heatmap.map((c) => (
+                    <span
+                      key={c.hour}
+                      title={`${String(c.hour).padStart(2, '0')}:00, ${c.active ? `${c.distractions} distractions` : 'no session'}`}
+                      className="h-8 rounded-[4px]"
+                      style={{
+                        background: !c.active
+                          ? 'var(--surface-2)'
+                          : c.distractions === 0
+                            ? 'var(--accent)'
+                            : c.distractions <= 3
+                              ? 'color-mix(in oklab, var(--accent) 55%, var(--surface-2))'
+                              : 'color-mix(in oklab, var(--danger) 60%, var(--surface-2))',
+                      }}
+                    />
+                  ))}
+                </div>
+                <div className="tnum mt-2 flex justify-between font-mono text-[11px] text-ink-3">
+                  <span>00</span>
+                  <span>06</span>
+                  <span>12</span>
+                  <span>18</span>
+                  <span>23</span>
+                </div>
+              </>
             ) : (
-              <div className="text-center">
-                <div className="text-[11px] text-white/20 font-light mb-1">No sessions recorded yet</div>
-                <div className="text-[9px] text-white/10 font-light">Activate to begin tracking</div>
-              </div>
+              <p className="mt-2 text-[14px] text-ink-3">Nothing logged today yet.</p>
             )}
-          </div>
+          </section>
 
-          {/* Activate Button */}
-          <button onClick={handleToggle} disabled={toggling} className="focus-btn-activate w-full mt-3 py-2.5 text-[10px] tracking-[0.2em] font-light">
-            {toggling ? 'ENGAGING...' : 'ACTIVATE FOCUS MODE'}
-          </button>
-        </>
-      )}
+          <section className="border-t border-line pt-6">
+            <h2 className="text-[15px] font-medium text-ink">All time</h2>
+            {stats && stats.total_sessions > 0 ? (
+              <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-5">
+                {[
+                  ['Hours focused', String(stats.total_hours)],
+                  ['Sessions', String(stats.total_sessions)],
+                  ['Average score', `${stats.avg_focus_score}`],
+                  ['Longest session', `${stats.longest_session_min} min`],
+                  ['Blocks', String(stats.total_pomodoros)],
+                  ['Distractions', String(stats.total_distractions)],
+                ].map(([k, v]) => (
+                  <div key={k}>
+                    <dt className="text-[12px] text-ink-3">{k}</dt>
+                    <dd className="tnum mt-1 text-[20px] text-ink">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : (
+              <p className="mt-2 text-[14px] text-ink-3">Your first session will show up here.</p>
+            )}
+            {focusState?.streak ? <p className="mt-5 text-[14px] text-ink-2">{focusState.streak}-day streak. Keep it going.</p> : null}
+          </section>
+        </div>
+      </div>
     </div>
   );
 }

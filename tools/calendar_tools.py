@@ -416,6 +416,52 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
         return f"Error retrieving calendar events for {date_label}: {e}"
 
 
+def list_upcoming_events(hours: int = 6, max_results: int = 20) -> List[Dict[str, Any]]:
+    """
+    Structured upcoming events (for proactive_engine, not for speaking):
+    [{"id", "summary", "start": aware datetime, "location", "meet"}]. All-day events are skipped.
+    Returns [] when the calendar isn't linked or the request fails.
+    """
+    service = _get_service()
+    if not service:
+        return []
+    now = datetime.now(timezone.utc)
+    out, seen = [], set()
+    calendar_ids = ['primary']
+    try:
+        for cal in service.calendarList().list().execute().get('items', []):
+            if cal.get('id') and cal['id'] != 'primary' and cal.get('selected', True):
+                calendar_ids.append(cal['id'])
+    except Exception:
+        pass
+    for cal_id in calendar_ids:
+        try:
+            items = service.events().list(
+                calendarId=cal_id, timeMin=now.isoformat(), timeMax=(now + timedelta(hours=hours)).isoformat(),
+                maxResults=max_results, singleEvents=True, orderBy='startTime',
+            ).execute().get('items', [])
+        except Exception:
+            continue
+        for item in items:
+            start = item.get('start', {}).get('dateTime')
+            if not start or item.get('id') in seen or item.get('status') == 'cancelled':
+                continue
+            seen.add(item.get('id'))
+            try:
+                start_dt = datetime.fromisoformat(start.replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            out.append({
+                "id": item.get('id'),
+                "summary": item.get('summary', 'Untitled event'),
+                "start": start_dt,
+                "location": item.get('location', ''),
+                "meet": bool(item.get('hangoutLink')),
+            })
+    out.sort(key=lambda e: e["start"])
+    return out
+
+
 _cached_user_timezone = None
 
 

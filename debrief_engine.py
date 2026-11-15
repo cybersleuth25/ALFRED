@@ -11,10 +11,7 @@ Synthesizes daily telemetry into a spoken executive summary and markdown dossier
 """
 
 import os
-import json
-import time
 import datetime
-import sqlite3
 import psutil
 from dotenv import load_dotenv
 
@@ -22,6 +19,8 @@ import shared
 import persona_engine
 import memory_engine
 import voice_engine
+import briefing_engine
+import digest_store
 
 load_dotenv()
 
@@ -73,7 +72,7 @@ def _get_todays_security_incidents() -> list:
         """, (f"{today_str}%",))
         rows = cursor.fetchall()
         return [{"type": r[0], "severity": r[1], "details": r[2], "time": r[3]} for r in rows]
-    except Exception as e:
+    except Exception:
         return []
     finally:
         if conn:
@@ -110,6 +109,61 @@ def _get_screenpipe_highlights() -> list:
                 conn.close()
             except Exception:
                 pass
+
+
+def _debrief_sections(tasks_info, incidents, focus_progress, focus_goal, focus_streak,
+                      distractions, battery_pct, screen_notes) -> list:
+    """[(SECTION, text)] in decreasing order of importance. Empty sources are omitted."""
+    sections = []
+    if incidents:
+        sections.append(("SECURITY", f"{len(incidents)} security incident(s) logged today."))
+    done, pending = tasks_info["completed"], tasks_info["pending"]
+    if done or pending:
+        bits = []
+        if done:
+            bits.append(f"{len(done)} completed today: {', '.join(done[:3])}")
+        if pending:
+            bits.append(f"{len(pending)} still pending: {', '.join(p['task'] for p in pending[:3])}")
+        sections.append(("TASKS", "; ".join(bits) + "."))
+    if focus_progress or focus_streak or distractions:
+        pct = round(focus_progress / max(1, focus_goal) * 100)
+        sections.append(("FOCUS", f"{focus_progress} of {focus_goal} focus minutes ({pct} percent), "
+                                  f"{focus_streak} day study streak, {distractions} distractions blocked."))
+    if screen_notes:
+        sections.append(("ACTIVITY", screen_notes[0]))
+    sections.append(("SYSTEM", f"Power state: {battery_pct}."
+                               + ("" if incidents else " No security incidents today.")))
+    return sections
+
+
+def _synthesize(messages: list) -> str:
+    """Gemini first, then the shared brain. Returns '' if both fail."""
+    system = messages[0]["content"]
+    prompt = system + "\n\n" + "\n\n".join(m["content"] for m in messages[1:])
+    try:
+        from google import genai
+        api_key = os.getenv("GEMINI_API_KEY")
+        if api_key:
+            client = genai.Client(api_key=api_key)
+            _synthesize.model = "gemini-2.5-flash"
+            return client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text.strip()
+    except Exception as e:
+        print(f"[Debrief Engine] Gemini synthesis failed, falling back to Groq: {e}")
+    try:
+        client, model_name = shared.get_brain(smart=True)
+        _synthesize.model = model_name
+        res = client.chat.completions.create(model=model_name, messages=messages, temperature=0.4)
+        return res.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"[Debrief Engine] Brain synthesis failed: {e}")
+        return ""
+
+
+def _fallback_debrief(title: str, today_date: str, sections: list) -> str:
+    parts = [f"Good evening, {title}."]
+    parts += [t if t.endswith(".") else t + "." for _, t in sections]
+    parts.append("Rest well.")
+    return " ".join(parts)
 
 
 def generate_executive_debrief(speak: bool = True) -> dict:
@@ -158,52 +212,40 @@ def generate_executive_debrief(speak: bool = True) -> dict:
         "recent_screen_activity": screen_notes[:3]
     }
 
-    # Synthesize briefing using Gemini / Groq Brain
-    prompt = (
+    # Same digest contract as briefing_engine (modelled on OpenJarvis' morning_digest):
+    # pre-collected data, decreasing importance, zero hallucination, <=200 words, no markup.
+    sections = _debrief_sections(tasks_info, incidents, focus_progress, focus_goal,
+                                 focus_streak, distractions, battery_pct, screen_notes)
+    title = persona.honorific
+    system = (
         f"You are {persona.display_name}. {persona.personality_prompt}\n"
-        f"Generate a spoken, podcast-style Evening Executive Debrief for {persona.honorific} {USER_NAME}.\n"
-        f"Telemetry data for today ({today_date}):\n"
-        f"{json.dumps(telemetry, indent=2)}\n\n"
-        "Requirements:\n"
-        "1. Spoken length: 3 to 5 natural paragraphs (~45-60 seconds speaking time).\n"
-        "2. Congratulate them on tasks accomplished, note any pending items gently, review their focus stats, and summarize overall security status.\n"
-        "3. Conclude with a warm, restorative sign-off urging rest and recharge for tomorrow.\n"
-        "4. Stay in character! No markdown tags or headers in the spoken text."
+        f"Today is {today_date}, {now_time}. Address the user as '{title}'.\n"
+        "You receive structured data from today. The data has ALREADY been collected and appears "
+        "in the user message inside <collected_data>.\n"
+        "Produce a concise spoken evening debrief in decreasing order of importance. Open briefly "
+        "with the honorific and end after the last supported item (no sign-off, no advice).\n"
+        "Rules:\n"
+        "- ONLY facts from the data. Zero hallucination.\n"
+        "- NEVER mention disconnected or unavailable sources.\n"
+        "- NEVER invent personal context or claim, offer, or suggest actions.\n"
+        "- Acknowledge every section that has data, even briefly.\n"
+        "- No markdown, emojis, bullets, or headers.\n"
+        f"- STRICT LIMIT: {briefing_engine.DIGEST_WORD_LIMIT} words. Be concise.\n"
+        f"- Use the honorific no more than {briefing_engine.MAX_HONORIFIC_USES} times."
     )
+    collected = "\n".join(f"[{name}] {text}" for name, text in sections)
+    user_msg = f"Give the evening debrief.\n<collected_data>\n{collected}\n</collected_data>"
 
-    spoken_script = ""
-    try:
-        from google import genai
-        api_key = os.getenv("GEMINI_API_KEY")
-        if api_key:
-            client = genai.Client(api_key=api_key)
-            resp = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt
-            )
-            spoken_script = resp.text.strip()
-    except Exception as e:
-        print(f"[Debrief Engine] Gemini synthesis failed, falling back to Groq: {e}")
+    art = briefing_engine.run_digest(
+        "evening", system, user_msg, collected, title, [n for n, _ in sections], _synthesize,
+        lambda: _fallback_debrief(title, today_date, sections),
+    )
+    spoken_script = art.text
 
-    if not spoken_script:
-        # Fallback to Groq / Local Brain
-        try:
-            client, model_name = shared.get_brain(smart=True)
-            res = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": f"You are {persona.display_name}. {persona.personality_prompt}"},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.7
-            )
-            spoken_script = res.choices[0].message.content.strip()
-        except Exception as e:
-            spoken_script = (
-                f"Good evening, {persona.honorific}. Today is {today_date}. "
-                f"You have logged {focus_progress} minutes of focus time. "
-                f"All security systems remain nominal. I suggest winding down and getting some rest for tomorrow, sir."
-            )
+    digest_store.save_daily_stats(datetime.date.today().isoformat(), {
+        "focus_minutes": focus_progress, "focus_goal": focus_goal, "streak": focus_streak,
+        "distractions": distractions, "tasks_completed": len(tasks_info["completed"]),
+    })
 
     # Save structured Markdown dossier
     filename = f"debrief_{datetime.date.today().strftime('%Y-%m-%d')}.md"
@@ -258,6 +300,21 @@ def generate_executive_debrief(speak: bool = True) -> dict:
         shared.push_state("speaking")
         voice_engine.speak(spoken_script)
         shared.push_caption("")
+        digest_store.mark_delivered(art.id, "voice")
+
+    try:
+        import telegram_notifier
+        if telegram_notifier.is_available():
+            fields = {"Focus": f"{focus_progress}/{focus_goal} min",
+                      "Pending": len(tasks_info["pending"]),
+                      "Incidents": len(incidents)}
+            if art.score is not None:
+                fields["Quality"] = f"{art.score:.1f}/10"
+            if telegram_notifier.notify("Evening Debrief", spoken_script, severity="info",
+                                        category="Daily Digest", fields=fields):
+                digest_store.mark_delivered(art.id, "telegram")
+    except Exception as e:
+        print(f"[Debrief Engine] Telegram push failed: {e}")
 
     return {
         "success": True,

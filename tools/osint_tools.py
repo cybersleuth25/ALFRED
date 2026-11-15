@@ -13,7 +13,7 @@ from datetime import datetime
 # ─────────────────────────────────────────────
 def search_web(query: str) -> str:
     """
-    Searches the web using DuckDuckGo and returns the top 3 results.
+    Searches the web using DuckDuckGo and returns the top 5 results.
     This gives Alfred knowledge of current events and facts he doesn't know.
     """
     try:
@@ -22,7 +22,7 @@ def search_web(query: str) -> str:
         except ImportError:
             from duckduckgo_search import DDGS
         with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=3))
+            results = list(ddgs.text(query, max_results=5))
         
         if not results:
             return f"No web results found for '{query}'."
@@ -39,60 +39,186 @@ def search_web(query: str) -> str:
 
 
 # ─────────────────────────────────────────────
-# TOOL 2: Top News Headlines (Google News RSS)
+# TOOL 2: News (Google News RSS)
 # ─────────────────────────────────────────────
+_NEWS_BASE = "hl=en-IN&gl=IN&ceid=IN:en"
+_NEWS_SECTIONS = {
+    "world": f"https://news.google.com/rss?{_NEWS_BASE}",
+    "technology": f"https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGRqTVhZU0FtVnVHZ0pKVGlnQVAB?{_NEWS_BASE}",
+    "science": f"https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp0Y1RjU0FtVnVHZ0pKVGlnQVAB?{_NEWS_BASE}",
+    "business": f"https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx6TVdZU0FtVnVHZ0pKVGlnQVAB?{_NEWS_BASE}",
+    "health": f"https://news.google.com/rss/topics/CAAqIQgKIhtDQkFTRGdvSUwyMHZNR3QwTlRFU0FtVnVLQUFQAQ?{_NEWS_BASE}",
+    "sports": f"https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp1ZEdvU0FtVnVHZ0pKVGlnQVAB?{_NEWS_BASE}",
+    "entertainment": f"https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNREpxYW5RU0FtVnVHZ0pKVGlnQVAB?{_NEWS_BASE}",
+}
+_SECTION_ALIASES = {"tech": "technology", "sport": "sports", "top": "world", "general": "world", "global": "world",
+                    "international": "world", "headlines": "world", "today": "world", "latest": "world", "": "world"}
+
+# Places whose name is spelled several ways in the press. A search for one spelling misses the
+# stories filed under the other, and speech-to-text invents a third ("chikkamanglure").
+_PLACE_SPELLINGS = (
+    ("Chikkamagaluru", "Chikmagalur", "Chikkamagalur"),
+    ("Bengaluru", "Bangalore"),
+    ("Mysuru", "Mysore"),
+    ("Mangaluru", "Mangalore"),
+    ("Shivamogga", "Shimoga"),
+    ("Hubballi", "Hubli"),
+    ("Belagavi", "Belgaum"),
+    ("Kalaburagi", "Gulbarga"),
+    ("Tumakuru", "Tumkur"),
+    ("Mumbai", "Bombay"),
+    ("Chennai", "Madras"),
+    ("Kolkata", "Calcutta"),
+    ("Gurugram", "Gurgaon"),
+    ("Thiruvananthapuram", "Trivandrum"),
+    ("Kochi", "Cochin"),
+    ("Puducherry", "Pondicherry"),
+    ("Prayagraj", "Allahabad"),
+    ("Varanasi", "Banaras", "Benares"),
+)
+_LOCAL_WORDS = {"local", "here", "my city", "my town", "my area", "nearby", "near me", "around me", "around here", "hometown"}
+
+
+def _home_city() -> str:
+    city = os.getenv("USER_CITY") or (os.getenv("ALFRED_USER_LOCATION", "").split(",")[0])
+    return city.strip().strip('"') or "Chikkamagaluru"
+
+
+def resolve_news_topic(topic: str):
+    """
+    What to search for, given what was asked (often as heard by speech-to-text).
+
+    Returns (label, section_url or None, search_query or None):
+      "technology"                -> a Google News section
+      "local" / "here"            -> the user's own city
+      "chikkamanglure"            -> ("Chikkamagaluru", None, '"Chikkamagaluru" OR "Chikmagalur" OR ...')
+      anything else               -> searched as given
+    """
+    import difflib
+    raw = (topic or "").strip().strip("?.!,'\"")
+    key = raw.lower()
+    key = _SECTION_ALIASES.get(key, key)
+    if key in _NEWS_SECTIONS:
+        return key, _NEWS_SECTIONS[key], None
+    if key in _LOCAL_WORDS:
+        raw = key = _home_city()
+    squashed = key.replace(" ", "").replace("-", "")
+    candidates = list(_PLACE_SPELLINGS)
+    home = _home_city()
+    if not any(home.lower() == n.lower() for names in candidates for n in names):
+        candidates.append((home,))
+    best, best_score = None, 0.0
+    for names in candidates:
+        for n in names:
+            score = difflib.SequenceMatcher(None, squashed, n.lower()).ratio()
+            if score > best_score:
+                best, best_score = names, score
+    # 0.8: "chikkamanglure" (0.89) and "chick magalur" (0.96) are Chikkamagaluru; "mangalore" (0.6) is not
+    if best and best_score >= 0.8 and len(squashed) >= 5:
+        return best[0], None, " OR ".join(f'"{n}"' for n in best)
+    return raw, None, raw
+
+
+def _age(dt) -> str:
+    from datetime import timezone
+    if dt is None:
+        return ""
+    secs = (datetime.now(timezone.utc) - dt).total_seconds()
+    if secs < 5400:
+        return f"{max(1, int(secs // 60))} min ago"
+    if secs < 86400:
+        return f"{int(round(secs / 3600))} hours ago"
+    days = int(secs // 86400)
+    return "yesterday" if days == 1 else f"{days} days ago"
+
+
+def _fetch_news_feed(url: str) -> list:
+    import re
+    import html
+    from email.utils import parsedate_to_datetime
+    resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
+    items = []
+    for raw in re.findall(r"<item>.*?</item>", resp.text, re.DOTALL):
+        t = re.search(r"<title>(.*?)</title>", raw, re.DOTALL)
+        if not t:
+            continue
+        title = html.unescape(t.group(1)).replace("<![CDATA[", "").replace("]]>", "").strip()
+        src = re.search(r"<source[^>]*>(.*?)</source>", raw, re.DOTALL)
+        source = html.unescape(src.group(1)).strip() if src else ""
+        if source and title.endswith(f" - {source}"):
+            title = title[: -len(source) - 3].strip()        # "Headline - Udayavani" -> "Headline"
+        else:
+            title = re.sub(r"\s+[-–—|]\s+[^-–—|]{2,40}$", "", title).strip()
+        when = None
+        pub = re.search(r"<pubDate>(.*?)</pubDate>", raw)
+        if pub:
+            try:
+                when = parsedate_to_datetime(pub.group(1).strip())
+            except Exception:
+                when = None
+        if len(title) >= 15:
+            items.append({"title": title, "source": source, "published": when})
+    return items
+
+
+def get_news_items(topic: str = "world", limit: int = 5) -> dict:
+    """
+    Structured news: {"label", "items": [{"title", "source", "published", "age"}], "error"}.
+
+    Section feeds come back in Google's own ranking. Searches are restricted to the last week
+    (the last month if the week is empty) and sorted newest first: a search feed is ordered by
+    relevance, so without this "any news on X" led with whatever story was biggest last year.
+    """
+    import urllib.parse
+    label, section_url, query = resolve_news_topic(topic)
+    try:
+        if section_url:
+            items = _fetch_news_feed(section_url)
+        else:
+            items = []
+            for window in ("7d", "30d"):
+                q = urllib.parse.quote_plus(f"{query} when:{window}")
+                items = _fetch_news_feed(f"https://news.google.com/rss/search?q={q}&{_NEWS_BASE}")
+                if items:
+                    break
+            from datetime import timezone
+            floor = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            items.sort(key=lambda i: i["published"] or floor, reverse=True)
+    except Exception as e:
+        return {"label": label, "items": [], "error": str(e)}
+    seen, unique = set(), []
+    for it in items:
+        key = "".join(ch for ch in it["title"].lower() if ch.isalnum())[:60]
+        if key in seen:
+            continue                                         # the same wire story from two outlets
+        seen.add(key)
+        it["age"] = _age(it["published"])
+        unique.append(it)
+        if len(unique) >= limit:
+            break
+    return {"label": label, "items": unique, "error": None}
+
+
 def get_news(topic: str = "world") -> str:
     """
-    Fetches the top 5 news headlines from Google News RSS.
-    topic can be: world, technology, science, business, health, sports, entertainment
+    Latest news headlines, newest first, each with its source and how old it is.
+    topic: a section (world, technology, science, business, health, sports, entertainment),
+    "local" for the user's own city, or anything else to search for: a place, a person, a subject
+    ("Chikkamagaluru", "ISRO launch", "Karnataka elections").
     """
-    try:
-        # Google News RSS feeds by topic
-        topic_map = {
-            "world": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
-            "technology": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGRqTVhZU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
-            "science": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp0Y1RjU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
-            "business": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx6TVdZU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
-            "health": "https://news.google.com/rss/topics/CAAqIQgKIhtDQkFTRGdvSUwyMHZNR3QwTlRFU0FtVnVLQUFQAQ?hl=en-IN&gl=IN&ceid=IN:en",
-            "sports": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRFp1ZEdvU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
-            "entertainment": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNREpxYW5RU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
-        }
-        topic_lower = topic.lower().strip()
-        if topic_lower in topic_map:
-            url = topic_map[topic_lower]
-        else:
-            import urllib.parse
-            query = urllib.parse.quote_plus(topic)
-            url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
-        
-        resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-        resp.raise_for_status()
-        
-        # Simple XML parsing without extra dependencies
-        import re
-        items = re.findall(r'<item>.*?</item>', resp.text, re.DOTALL)
-        
-        if not items:
-            return "Could not fetch news at this time."
-        
-        headlines = []
-        for item in items[:5]:
-            title_match = re.search(r'<title>(.*?)</title>', item)
-            pub_match = re.search(r'<pubDate>(.*?)</pubDate>', item)
-            
-            title = title_match.group(1) if title_match else "Unknown"
-            # Clean CDATA markers
-            title = title.replace("<![CDATA[", "").replace("]]>", "").strip()
-            
-            pub = ""
-            if pub_match:
-                pub = pub_match.group(1).strip()
-            
-            headlines.append(f"• {title}")
-        
-        return "Top Headlines:\n" + "\n".join(headlines)
-    except Exception as e:
-        return f"Failed to fetch news: {e}"
+    result = get_news_items(topic)
+    label = result["label"]
+    if result["error"]:
+        return f"Failed to fetch news: {result['error']}"
+    if not result["items"]:
+        return f"No recent news found for '{label}'."
+    lines = []
+    for i, it in enumerate(result["items"], 1):
+        tail = ", ".join(x for x in (it["source"], it["age"]) if x)
+        lines.append(f"{i}. {it['title']}" + (f" ({tail})" if tail else ""))
+    heading = "Top headlines" if label == "world" else f"Latest news on {label}"
+    return f"{heading} (newest first):\n" + "\n".join(lines)
 
 
 # ─────────────────────────────────────────────
@@ -220,7 +346,12 @@ def reverse_email_lookup(email: str) -> str:
     
     try:
         # Run holehe via subprocess, telling it to only show positive matches and no color codes
-        cmd = ["./venv/Scripts/python", "-m", "holehe", email, "--only-used", "--no-color"]
+        email = (email or "").strip()
+        # Must be an address, never something the command line would read as an option
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email):
+            return f"'{email}' is not a valid e-mail address."
+        import sys
+        cmd = [sys.executable, "-m", "holehe", email, "--only-used", "--no-color"]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         
         output = result.stdout

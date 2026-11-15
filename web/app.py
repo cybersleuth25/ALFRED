@@ -24,6 +24,44 @@ if __name__ == '__main__':
             webbrowser.open("http://127.0.0.1:8000")
             sys.exit(0)
 
+# ── Console capture ──
+# Under pythonw (start_alfred.bat / .vbs) there is no console and every print() is
+# lost, which hides what the voice loop heard. Keep it in logs/console.log instead.
+if sys.stdout is None or os.getenv("ALFRED_CONSOLE_LOG", "").lower() == "true":
+    class _TimestampedLog:
+        def __init__(self, path):
+            self._f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+            self._at_line_start = True
+
+        def write(self, text):
+            from datetime import datetime as _dt
+            for piece in text.splitlines(keepends=True):
+                if self._at_line_start and piece.strip():
+                    self._f.write(_dt.now().strftime("[%H:%M:%S] "))
+                self._f.write(piece.replace("\r", "\n"))
+                self._at_line_start = piece.endswith(("\n", "\r"))
+            return len(text)
+
+        def flush(self):
+            self._f.flush()
+
+        def isatty(self):
+            return False
+
+        def reconfigure(self, **_kw):
+            pass
+
+    _log_dir = os.path.join(_ROOT, "logs")
+    os.makedirs(_log_dir, exist_ok=True)
+    _console_path = os.path.join(_log_dir, "console.log")
+    try:
+        if os.path.exists(_console_path) and os.path.getsize(_console_path) > 5 * 1024 * 1024:
+            os.replace(_console_path, _console_path + ".1")  # keep one previous run's worth
+    except OSError:
+        pass
+    sys.stdout = sys.stderr = _TimestampedLog(_console_path)
+    print(f"\n===== Alfred starting (pid {os.getpid()}) =====")
+
 import json
 import re
 import asyncio
@@ -255,6 +293,18 @@ def get_health(force: bool = False) -> dict:
 async def api_health():
     return JSONResponse(await asyncio.to_thread(get_health))
 
+@app.get("/api/jobs")
+async def api_jobs():
+    """Last run / last error of every scheduled job (briefing, debrief, boot, ...)."""
+    cron = sys.modules.get("cron_engine")  # only present when the scheduler runs in this process
+    jobs = cron.get_job_status() if cron else {}
+    # unauthenticated GET: expose only the exception type, never the message (may carry URLs/keys)
+    for st in jobs.values():
+        if st.get("error"):
+            st["error"] = st["error"].split(":", 1)[0]
+    return JSONResponse(jobs)
+
+
 web_dir = os.path.dirname(__file__)
 dist_dir = os.path.abspath(os.path.join(web_dir, '..', 'frontend', 'dist'))
 
@@ -327,8 +377,9 @@ async def stream(request: Request):
         finally:
             shared.event_queue.unsubscribe(subscriber)
             ui_active_connections -= 1
-            # Background daemons (sentry, tripwires) keep running unless explicitly opted out
-            if ui_active_connections <= 0 and os.getenv("ALFRED_EXIT_ON_UI_CLOSE", "false").lower() == "true":
+            # Closing the HUD quits Alfred (10s grace for reloads). The boot launchers set
+            # ALFRED_EXIT_ON_UI_CLOSE=false so sentry/tripwire daemons keep running headless.
+            if ui_active_connections <= 0 and os.getenv("ALFRED_EXIT_ON_UI_CLOSE", "true").lower() == "true":
                 asyncio.create_task(delayed_shutdown())
 
     return EventSourceResponse(event_generator())
@@ -396,20 +447,21 @@ async def api_focus_toggle(request: Request):
         data = await request.json()
         action = data.get('action', 'toggle')
         
+        # Off the event loop: deactivate() writes an LLM report, and a blocked loop freezes /stream
         if action == 'activate':
             if not shared.omega_active:
-                study_mentor.activate()
+                await asyncio.to_thread(study_mentor.activate)
                 return JSONResponse({"status": "activated"})
         elif action == 'deactivate':
             if shared.omega_active:
-                study_mentor.deactivate()
+                await asyncio.to_thread(study_mentor.deactivate)
                 return JSONResponse({"status": "deactivated"})
         else: # toggle
             if shared.omega_active:
-                study_mentor.deactivate()
+                await asyncio.to_thread(study_mentor.deactivate)
                 return JSONResponse({"status": "deactivated"})
             else:
-                study_mentor.activate()
+                await asyncio.to_thread(study_mentor.activate)
                 return JSONResponse({"status": "activated"})
                 
         return JSONResponse({"status": "unchanged"})
@@ -813,7 +865,7 @@ async def api_screen_copilot(req: Request):
         data = await req.json() if await req.body() else {}
         query = data.get("query", "What is on my screen?")
         mode = data.get("mode", "general")
-        res = screen_copilot.analyze_screen(query, mode=mode)
+        res = await asyncio.to_thread(screen_copilot.analyze_screen, query, mode=mode)
         return JSONResponse(res)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -867,7 +919,8 @@ async def api_debrief_run(req: Request):
         import debrief_engine
         data = await req.json() if await req.body() else {}
         speak = data.get("speak", False)
-        res = debrief_engine.generate_executive_debrief(speak=speak)
+        # Runs for as long as the debrief is being spoken: keep it off the event loop
+        res = await asyncio.to_thread(debrief_engine.generate_executive_debrief, speak=speak)
         return JSONResponse(res)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -901,16 +954,21 @@ async def api_command(req: Request):
             p = persona_engine.get_active_persona()
             reply = f"{p.display_name} online and ready."
             shared.push_log(reply, author=p.display_name)
-            voice_engine.speak(reply)
+            await asyncio.to_thread(voice_engine.speak, reply)
             return JSONResponse({"success": True, "reply": reply})
 
         shared.push_state("processing")
-        reply = llm_engine.generate_response(command_text)
+        # The model call and the speech both take seconds. On the event loop they froze the
+        # /stream feed, so "Thinking" and the reply only reached the console after he finished talking.
+        reply = await asyncio.to_thread(llm_engine.generate_response, command_text)
+        if (reply or "").strip() == "[IGNORE]":
+            # "not addressed to me" is a microphone verdict; something typed here always is
+            reply = f"I didn't find a request in that, {persona.honorific}."
         
         shared.push_state("speaking")
         shared.push_log(reply, author=persona.display_name)
         shared.push_caption(reply)
-        voice_engine.speak(reply)
+        await asyncio.to_thread(voice_engine.speak, reply)
         shared.push_caption("")
         shared.push_state("idle")
         
@@ -951,7 +1009,8 @@ async def api_meeting_stop():
     """Stops meeting recording and returns generated executive notes."""
     try:
         from tools import developer_tools
-        res = developer_tools.meeting_notetaker("stop")
+        # Transcribes the whole recording and writes the minutes: off the event loop
+        res = await asyncio.to_thread(developer_tools.meeting_notetaker, "stop")
         import shared
         shared.push_meeting_state(developer_tools.get_meeting_status_dict())
         return JSONResponse({"success": True, "notes": res, "status": developer_tools.get_meeting_status_dict()})
@@ -1035,6 +1094,7 @@ async def api_speech_stop():
         import voice_engine
         import shared
         voice_engine.stop_speaking()
+        shared.push_pause_state(False)  # a stopped sentence is no longer "paused"
         shared.alfred_halted = True
         shared.push_state("idle")
         shared.push_caption("")

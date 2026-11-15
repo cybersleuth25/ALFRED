@@ -26,7 +26,7 @@ interface CommandCenterProps {
   onClose?: () => void;
 }
 
-export default function CommandCenter({ active, focusState, lockdown, onClose }: CommandCenterProps) {
+export default function CommandCenter({ active, focusState, onClose }: CommandCenterProps) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -87,7 +87,7 @@ export default function CommandCenter({ active, focusState, lockdown, onClose }:
 
           {/* Focus Mode */}
           <div className="area-focus bento-cell" style={{ animationDelay: '180ms' }}>
-            <FocusPanel focusState={focusState} lockdown={lockdown} />
+            <FocusPanel focusState={focusState} />
           </div>
 
           {/* OSINT Intel */}

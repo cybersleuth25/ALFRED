@@ -6,7 +6,12 @@ import os
 import subprocess
 import datetime
 import shared
+import people_engine
 import numpy as np
+
+PRESENCE_SCORE = float(os.getenv("FACE_PRESENCE_SCORE", "0.6"))   # this confident it's a face: someone is at the desk
+IDENTITY_SCORE = float(os.getenv("FACE_IDENTITY_SCORE", "0.9"))   # this confident: clear enough to say whose face it is
+NO_FACE_CHECKS_BEFORE_GONE = 3                                     # empty checks in a row (one every ~3 s) before "gone"
 
 FACE_DETECTION_MODEL = os.path.join(os.path.dirname(__file__), "face_detection_yunet_2023mar.onnx")
 FACE_RECOGNITION_MODEL = os.path.join(os.path.dirname(__file__), "face_recognition_sface_2021dec.onnx")
@@ -59,9 +64,14 @@ def _security_loop():
             print(f"[Security Engine] Error loading authorized face: {e}")
 
     cap = None
+    no_face_checks = 0
     try:
         try:
-            detector = cv2.FaceDetectorYN.create(FACE_DETECTION_MODEL, "", (320, 320), 0.9, 0.3, 5000)
+            # Detect generously, identify strictly. At 0.9 a face that is looking down, half lit or
+            # leaning on a hand is "no face", and Alfred decided you had left the room. Anything
+            # over PRESENCE_SCORE counts as someone being here; only faces over IDENTITY_SCORE are
+            # matched against the owner (and can raise an intruder strike), exactly as before.
+            detector = cv2.FaceDetectorYN.create(FACE_DETECTION_MODEL, "", (320, 320), PRESENCE_SCORE, 0.3, 5000)
             recognizer = cv2.FaceRecognizerSF.create(FACE_RECOGNITION_MODEL, "")
         except Exception as e:
             print(f"[Security Engine] Error initializing OpenCV Face Recognizer: {e}")
@@ -112,9 +122,41 @@ def _security_loop():
             height, width, _ = frame.shape
             detector.setInputSize((width, height))
             _, faces = detector.detect(frame)
-            
+
             if faces is not None and len(faces) > 0:
-                face = faces[0]
+                shared.face_last_seen = time.time()
+                no_face_checks = 0
+                faces = [f for f in faces if f[14] >= IDENTITY_SCORE]   # column 14 is the detector's confidence
+                if not faces:
+                    # Someone is there, but not clearly enough to say who: no strikes, and no "gone" either
+                    try:
+                        import room_awareness
+                        room_awareness.observe(frame, [])
+                    except Exception as e:
+                        print(f"[Security Engine] Room awareness error: {e}")
+                    continue
+
+            if faces is not None and len(faces) > 0:
+                # Identify every face, not just the first: a friend sitting closer
+                # to the camera must not count as an intruder while the owner is here.
+                identities = []
+                owner_face = None
+                for face in faces:
+                    try:
+                        feature = recognizer.feature(recognizer.alignCrop(frame, face))
+                        ident = people_engine.identify(feature)
+                    except Exception:
+                        continue
+                    identities.append(ident)
+                    if ident["kind"] == "owner" and owner_face is None:
+                        owner_face = face
+                try:
+                    import room_awareness
+                    room_awareness.observe(frame, identities)
+                except Exception as e:
+                    print(f"[Security Engine] Room awareness error: {e}")
+
+                face = owner_face if owner_face is not None else faces[0]
                 # Calculate gaze / head pose orientation relative to webcam
                 try:
                     re_x, le_x, nose_x = face[4], face[6], face[8]
@@ -128,23 +170,23 @@ def _security_loop():
                     shared.user_facing_camera = True
 
                 if authorized_vector:
-                    aligned_face = recognizer.alignCrop(frame, face)
-                    feature = recognizer.feature(aligned_face)
-                    
-                    # SFace cosine similarity (lowered threshold to 0.25 for better tolerance)
-                    auth_arr = np.array(authorized_vector, dtype=np.float32).reshape(1, 128)
-                    score = recognizer.match(auth_arr, feature, cv2.FaceRecognizerSF_FR_COSINE)
-                    
-                    print(f"[Security Engine] Face check score: {score:.3f}")
-                    
-                    if score >= 0.25:
+                    owner_here = owner_face is not None
+                    shared.camera_checked_at = time.time()
+                    if owner_here:
+                        shared.owner_seen_at = time.time()
+                    only_known = bool(identities) and all(i["kind"] == "known" for i in identities)
+                    best = max((i["score"] for i in identities), default=0.0)
+                    print(f"[Security Engine] Faces: {len(identities)}, owner {'present' if owner_here else 'absent'} (best {best:.3f})")
+
+                    if owner_here:
                         shared.face_present = True
                         _unauthorized_strikes = 0  # Reset strikes
                     else:
                         _unauthorized_strikes += 1
-                        print(f"[Security Engine] Low score warning ({_unauthorized_strikes}/3 strikes)")
-                        
-                        if _unauthorized_strikes == 1:
+                        print(f"[Security Engine] Owner not in view ({_unauthorized_strikes}/3 strikes)")
+
+                        # People the owner introduced don't get intruder snapshots
+                        if _unauthorized_strikes == 1 and not only_known:
                             # Take snapshot on first strike
                             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                             incident_dir = os.path.join(os.path.dirname(__file__), "assets", "incidents")
@@ -169,8 +211,18 @@ def _security_loop():
                             # Sleep a bit longer after locking
                             time.sleep(10)
             else:
-                shared.face_present = False
-                shared.user_facing_camera = False
+                try:
+                    import room_awareness
+                    room_awareness.observe(frame, [])  # lets departures register
+                except Exception as e:
+                    print(f"[Security Engine] Room awareness error: {e}")
+                # One empty frame is a blink, a yawn or a glance at the phone. Only several in a row
+                # (about ten seconds) mean the chair is empty.
+                no_face_checks += 1
+                shared.camera_checked_at = time.time()
+                if no_face_checks >= NO_FACE_CHECKS_BEFORE_GONE:
+                    shared.face_present = False
+                    shared.user_facing_camera = False
                 _unauthorized_strikes = 0 # If no face is detected at all, don't increase strikes (user walked away)
     finally:
         if cap is not None:

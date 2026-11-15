@@ -65,6 +65,69 @@ ASSISTANT_COMMAND_PATTERNS = [
 # Follow-up conversational window in seconds (after Alfred finishes answering)
 ATTENTIVE_WINDOW_SECONDS = float(os.getenv("ATTENTIVE_FOLLOWUP_TIMEOUT", "8.0"))
 
+_RE_ASSISTANT_NAME = re.compile(r"\b(?:alfred|jarvis|alford|elfred|alfie|tarvis|jarwis|aal-fred)\b")
+_RE_VOCATIVE_WORD = re.compile(
+    r"(?:^|\b(?:hey|hi|ok|okay|yo|suno|hello)\s+)(?:friday|assistant|computer)\b"   # "friday, play..." / "hey computer"
+    r"|,\s*(?:friday|assistant|computer)[.!?]?$")                                    # "what's next, friday?"
+_RE_FRIDAY_THE_DAY = re.compile(r"\b(?:on|this|next|last|every|by|till|until|before|after|is|it's|its)\s+friday\b")
+
+
+def names_assistant(lower: str) -> bool:
+    """Is he being called by name? Whole words only, and "friday", "assistant" and "computer"
+    count only when used to address him: "see you on friday" and "my computer is slow" are
+    not calls for attention."""
+    if _RE_ASSISTANT_NAME.search(lower):
+        return True
+    return bool(_RE_VOCATIVE_WORD.search(lower)) and not _RE_FRIDAY_THE_DAY.search(lower)
+
+
+def sounds_like_side_talk(text: str) -> bool:
+    """Words plainly meant for another person ("bro, ...", "call you back") and not naming the assistant."""
+    lower = (text or "").lower()
+    if names_assistant(lower):
+        return False
+    return any(re.search(p, lower) for p in SIDE_TALK_VOCATIVES + SIDE_TALK_PATTERNS)
+
+
+def presence() -> tuple:
+    """
+    What the camera knows about who the words are for: (facing, others).
+
+    facing  True: looking at the screen. False: head turned away. None: not in view, so unknown
+            (a dark room or a covered camera must not make him deaf).
+    others  people in the room besides the owner, as short descriptions.
+    """
+    facing = None
+    if getattr(shared, "face_present", False):
+        facing = bool(getattr(shared, "user_facing_camera", True))
+    others = []
+    try:
+        import room_awareness
+        others = room_awareness.others_present()
+    except Exception:
+        pass
+    return facing, others
+
+
+def presence_line(user_title: str = "the user") -> str:
+    """One line for the model's context, so its own "is this for me?" judgement uses the room too."""
+    facing, others = presence()
+    if facing is None and not others:
+        return ""
+    bits = []
+    if facing is True:
+        bits.append(f"{user_title} is facing the screen")
+    elif facing is False:
+        bits.append(f"{user_title} has turned away from the screen")
+    if others:
+        bits.append("also in the room: " + ", ".join(others))
+    line = "WHO THE WORDS ARE FOR: " + "; ".join(bits) + "."
+    if others or facing is False:
+        line += (" Speech that doesn't name you or clearly ask you for something is probably meant for "
+                 "someone else: answer [IGNORE].")
+    return "\n" + line
+
+
 def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, float]:
     """
     Evaluates whether an utterance is directed at Alfred/JARVIS or is side-talk.
@@ -88,9 +151,8 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
         pass
 
     # ── SIGNAL 1: Explicit Assistant Name / Wake Invocation ──
-    for name in ASSISTANT_IDENTIFIERS:
-        if name in lower:
-            return True, "explicit_assistant_name", 1.0
+    if names_assistant(lower):
+        return True, "explicit_assistant_name", 1.0
 
     # ── SIGNAL 2: Active Dialogue State Context ──
     # If Alfred explicitly asked the user for confirmation or choice,
@@ -108,7 +170,26 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
     # and no human-addressed vocative or phone pattern is present, treat as directed!
     if getattr(shared, 'alfred_awake', False):
         if not has_side_voc and not has_side_pat:
-            return True, "active_conversation_mode", 0.90
+            # Being awake is not enough: he may be dictating to another app, thinking aloud or on a
+            # call, all while facing the screen. So it counts if it sounds like something you'd say
+            # to an assistant, or it is a prompt reply to what the assistant just said.
+            facing, others = presence()
+            alone = not others and facing is not False
+            if any(re.search(pat, lower) for pat in ASSISTANT_COMMAND_PATTERNS):
+                return True, "active_conversation_command", 0.88 if alone else 0.85
+            try:
+                import voice_engine
+                since = time.time() - voice_engine.get_last_spoken_time()
+            except Exception:
+                since = 1e9
+            if since <= ATTENTIVE_WINDOW_SECONDS:
+                # Alone, a reply can be a full sentence or a question; in company, only a short one.
+                if len(words) <= (8 if alone else 6) or (alone and lower.endswith("?")):
+                    return True, f"reply_to_assistant ({since:.1f}s)", 0.80 if alone else 0.75
+            if alone:
+                return False, "not_addressed_to_assistant", 0.70
+            why = "company_in_room" if others else "turned_away_from_screen"
+            return False, f"{why}_not_addressed", 0.80
 
     # ── SIGNAL 3: Interpersonal Vocative Check (Talking to another human) ──
     if has_side_voc:
@@ -145,7 +226,7 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
     time_since_speech = now - last_spoken
 
     if 0 < time_since_speech <= ATTENTIVE_WINDOW_SECONDS:
-        if len(words) <= 5 and not has_side_vocative and not has_side_pattern:
+        if len(words) <= 5 and not has_side_voc and not has_side_pat:
             return True, f"attentive_turn_followup ({time_since_speech:.1f}s)", 0.75
 
     # ── SIGNAL 8: Fast Brain Verification for Ambiguous Sentences ──

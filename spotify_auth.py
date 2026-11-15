@@ -31,7 +31,7 @@ load_dotenv()
 CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
 CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
-SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-recently-played"
+SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-recently-played user-top-read"
 
 ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
 

@@ -484,9 +484,8 @@ class SwarmOrchestratorV2:
         try:
             import telegram_notifier
             if telegram_notifier.is_available():
-                telegram_notifier.send_alert(
-                    f"[Deep Research Swarm Complete]\nTopic: {topic}\nSaved to: {filename}"
-                )
+                telegram_notifier.notify("Deep Research Complete", severity="success", category="Swarm",
+                                         fields={"Topic": topic, "Saved to": filename})
         except Exception:
             pass
 
@@ -496,6 +495,11 @@ class SwarmOrchestratorV2:
 
         # Extract executive summary bullet points for voice response
         spoken_summary = self._extract_spoken_summary(topic, dossier, filename)
+        try:  # bullets are lifted from markdown: strip emphasis/links/emoji so it speaks cleanly
+            import briefing_engine
+            spoken_summary = briefing_engine._clean_for_speech(spoken_summary)
+        except Exception:
+            pass
         # Sanitize non-ASCII characters that might trip Windows voice/charmap
         spoken_summary = spoken_summary.replace('\u2011', '-').replace('\u2013', '-').replace('\u2014', '--')
         return spoken_summary

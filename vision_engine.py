@@ -234,11 +234,12 @@ def _save_incident(frame, threat_score, threat_level):
         try:
             import telegram_notifier
             if telegram_notifier.is_available():
-                telegram_notifier.send_photo_alert(
-                    img_path,
-                    f"🚨 SENTRY ALERT: {threat_level.upper()} THREAT ({threat_score:.0f}%)\n"
-                    f"A person was detected and then hid from the camera.\n"
-                    f"Timestamp: {datetime.now().strftime('%H:%M:%S')}"
+                telegram_notifier.notify(
+                    "Sentry Alert", "A person was detected and then hid from the camera.",
+                    severity="critical", category="Security",
+                    fields={"Threat": f"{threat_level.upper()} ({threat_score:.0f}%)",
+                            "Time": datetime.now().strftime('%H:%M:%S')},
+                    photo=img_path,
                 )
         except Exception as e:
             print(f"[Vision Engine] Telegram alert failed: {e}")

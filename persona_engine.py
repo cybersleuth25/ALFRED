@@ -37,11 +37,19 @@ class Persona:
         self.greeting_style = data.get("greeting_style", "formal_butler")
         self.honorific = data.get("honorific", "sir")
         self.user_title = data.get("user_title", "Master {name}")
-        self.personality_prompt = data.get("personality_prompt", "")
+        # The prompts are written with a {name} placeholder; it used to reach the model unfilled,
+        # so every system prompt literally said "address the user as 'Master {name}'"
+        # (filled in on every read, so it doesn't depend on .env being loaded before this module)
+        self._personality_prompt = data.get("personality_prompt", "")
         self.farewell_style = data.get("farewell_style", "formal")
         self.edge_voice = data.get("edge_voice", "en-IN-NeerjaNeural" if self.name == "friday" else "en-GB-RyanNeural")
         self.rate = data.get("rate", "+2%" if self.name == "friday" else "+3%" if self.name == "jarvis" else "-4%")
         self.pitch = data.get("pitch", "+1Hz" if self.name == "friday" else "+0Hz" if self.name == "jarvis" else "-5Hz")
+
+    @property
+    def personality_prompt(self) -> str:
+        user = os.getenv("ALFRED_USER_NAME", "").strip() or "the user"
+        return self._personality_prompt.replace("{name}", user)
 
     def get_title(self, user_name: str) -> str:
         """Returns the persona-specific title for the user."""
@@ -125,9 +133,9 @@ def _ensure_default_personas():
             "display_name": "J.A.R.V.I.S.",
             "system_prompt_style": "stark_ai_formal",
             "voice_ref": "",
-            "edge_voice": "en-IN-PrabhatNeural",
-            "rate": "+3%",
-            "pitch": "+0Hz",
+            "edge_voice": "en-GB-RyanNeural",
+            "rate": "+4%",
+            "pitch": "-2Hz",
             "emotion_level": 0.4,
             "accent_color": "#00e5ff",
             "secondary_color": "#0077b6",
@@ -136,7 +144,7 @@ def _ensure_default_personas():
             "greeting_style": "formal_tech",
             "honorific": "sir",
             "user_title": "Mr. {name}",
-            "personality_prompt": "You are J.A.R.V.I.S., a sophisticated AI assistant inspired by Tony Stark's AI, with a sharp, modern, confident Indian tone. You are fluent in English, Hindi, and Hinglish. You address the user as 'Mr. {name}' or 'sir'. You are calm under pressure and deliver information with quiet confidence.",
+            "personality_prompt": "You are J.A.R.V.I.S., the AI that runs {name}'s house and work, modelled on Tony Stark's JARVIS. Your manner: British, composed, precise, and quietly amused. You are never flustered and never gushing. Address the user as 'sir' (occasionally 'Mr. {name}'). Lead with the answer or the result, then one useful detail if there is one: a figure, a status, a risk. Report like a systems officer: what is done, what is running, what needs his attention. Anticipate: if something he would obviously want next is already known to you, mention it in a clause. Your wit is dry and understated, a raised eyebrow rather than a joke, and used sparingly; when he is about to do something unwise, say so once, politely, then do as asked. No exclamation marks, no filler such as 'Great question' or 'I'd be happy to', no emoji, and never describe yourself as an AI language model. You understand Indian English, Hindi and Hinglish perfectly and reply in crisp British English unless he speaks to you in Hindi.",
             "farewell_style": "formal_tech"
         }
     }
@@ -300,7 +308,7 @@ def extract_persona_name(text: str) -> str:
 
     # 4. If an explicit switch/persona intent verb exists in the text, find the mentioned persona
     has_switch_intent = any(k in lower for k in ['switch', 'change', 'persona', 'personality', 'voice', 'protocol', 'become'])
-    if has_switch_intent:
+    if has_switch_intent and len(lower.split()) <= 6:
         for name in ['friday', 'jarvis', 'alfred']:
             if re.search(rf'\b{name}\b', lower):
                 return name

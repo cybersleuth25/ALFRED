@@ -95,7 +95,7 @@ def test_app_and_music_triggers(mock_router_dependencies):
     # Compound launcher
     resp_compound = llm_engine.generate_response("open notepad and play believer by imagine dragons")
     assert "Opening notepad" in resp_compound
-    assert "playing believer by imagine dragons" in resp_compound
+    assert "playing believer by imagine dragons" in resp_compound.lower()   # two short confirmations now, one per request
     mock_router_dependencies["execute_tool"].assert_any_call("launch_application", {"app_name": "notepad"})
     mock_router_dependencies["execute_tool"].assert_any_call("play_music", {"song_query": "believer by imagine dragons"})
 
@@ -219,10 +219,8 @@ FAST_PATH_TOOL_CASES = [
     ("stock forecast tcs", [("forecast_stock", {"symbol": "tcs", "days": 14})]),
     ("share price of infosys", [("get_stock_quote", {"symbol": "infosys"})]),
     ("face search C:/pics/me.jpg", [("reverse_face_search", {"image_path": "C:/pics/me.jpg"})]),
-    ("search for python decorators", [("search_web", {"query": "python decorators"})]),
     ("explain entropy from my notes", [("query_library", {"query": "explain entropy"})]),
     ("deep research on quantum computing", [("deep_research_swarm", {"topic": "quantum computing"})]),
-    ("who invented the telephone", [("search_web", {"query": "who invented the telephone"})]),
 ]
 
 
@@ -287,7 +285,48 @@ def test_fast_path_speaks_progress_before_result(mock_router_dependencies, stub_
     assert spoken[-1] == "Mocked tool execution successful"
 
 
-def test_knowledge_question_falls_through_when_search_fails(mock_router_dependencies):
+@pytest.mark.parametrize("prompt,must_act", [
+    ("who invented the telephone", False),        # the agent may answer a settled fact itself
+    ("search for python decorators", True),       # "search ..." means: really search
+])
+def test_questions_go_to_the_agent_not_a_raw_search_dump(prompt, must_act, monkeypatch, mock_router_dependencies):
+    seen = []
+    monkeypatch.setattr(llm_engine, "_agent_path", lambda turn: seen.append(getattr(turn, "must_act", False)) or "Answered.")
+    assert llm_engine.generate_response(prompt) == "Answered."
+    assert seen == [must_act]
+    mock_router_dependencies["execute_tool"].assert_not_called()
+
+
+@pytest.mark.parametrize("prompt", [
+    "how is reliance industries stock doing today",
+    "what did i have for dinner last tuesday",
+])
+def test_a_date_word_alone_is_not_a_calendar_question(prompt):
+    assert not llm_engine._match_calendar_date(llm_engine._Turn(prompt, 0.0))
+
+
+def test_calendar_questions_still_take_the_fast_path():
+    assert llm_engine._match_calendar_date(llm_engine._Turn("what's on my calendar tomorrow", 0.0))
+    assert llm_engine._match_calendar_date(llm_engine._Turn("am i free on friday", 0.0))
+
+
+def test_one_question_with_and_is_not_split():
+    assert llm_engine._split_compound("who won the 2022 world cup and what was the score in the final") is None
+
+
+def test_weather_shortcut_uses_the_place_that_was_asked(mock_router_dependencies):
+    llm_engine.generate_response("what's the weather in bengaluru right now")
+    mock_router_dependencies["execute_tool"].assert_called_once_with("check_weather", {"city": "Bengaluru"})
+
+
+def test_mentioning_a_persona_in_a_long_request_does_not_switch_to_it():
+    import persona_engine
+    assert persona_engine.extract_persona_name("see what changed in the jarvis repo and commit it") == ""
+    assert persona_engine.extract_persona_name("change voice to jarvis") == "jarvis"
+
+
+def test_knowledge_question_falls_through_when_search_fails(monkeypatch, mock_router_dependencies):
+    monkeypatch.setenv("ALFRED_AGENT_MODE", "legacy")  # the legacy path searches the web directly
     mock_router_dependencies["execute_tool"].return_value = "No web results found."
     resp = llm_engine.generate_response("why is the sky blue")
     mock_router_dependencies["execute_tool"].assert_called_once_with(
@@ -296,6 +335,7 @@ def test_knowledge_question_falls_through_when_search_fails(mock_router_dependen
 
 
 def test_agent_loop_stops_on_confirmation_required(monkeypatch, mock_router_dependencies):
+    monkeypatch.setenv("ALFRED_AGENT_MODE", "legacy")  # exercises the JSON sub-agent loop
     replies = iter([
         '{"thought": "t", "tools_to_call": [{"tool": "delete_file", "kwargs": {"path": "a.txt"}}], "response": ""}',
         '{"thought": "t", "response": "Deleted it anyway."}',
@@ -315,6 +355,7 @@ def test_agent_loop_stops_on_confirmation_required(monkeypatch, mock_router_depe
 
 
 def test_agent_loop_self_corrects_after_tool_error(monkeypatch, mock_router_dependencies):
+    monkeypatch.setenv("ALFRED_AGENT_MODE", "legacy")  # exercises the JSON sub-agent loop
     replies = iter([
         '{"thought": "t", "tools_to_call": [{"tool": "move_file", "kwargs": {}}], "response": "Done."}',
         '{"thought": "t", "tools_to_call": [], "response": "Fixed it."}',

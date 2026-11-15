@@ -14,7 +14,6 @@ import threading
 import datetime
 import psutil
 import cv2
-from dotenv import load_dotenv
 
 import shared
 import memory_engine
@@ -162,18 +161,16 @@ def _usb_monitor_loop():
                 try:
                     import telegram_notifier
                     if telegram_notifier.is_available():
-                        caption = (
-                            f"🚨 *DIGITAL TRIPWIRE ALERT: USB INSERTION*\n\n"
-                            f"Drive(s): `{drive_str}`\n"
-                            f"Time: {datetime.datetime.now().strftime('%Y-%m-%d %I:%M:%S %p')}\n"
-                            f"Incident ID: #{inc_id}\n\nPhoto evidence attached."
+                        has_photo = bool(snapshot_path and os.path.exists(snapshot_path))
+                        sent = telegram_notifier.notify(
+                            "Digital Tripwire: USB Insertion", "Photo evidence attached." if has_photo else "",
+                            severity="critical", category="Security",
+                            fields={"Drive(s)": drive_str,
+                                    "Time": datetime.datetime.now().strftime('%I:%M:%S %p'),
+                                    "Incident": f"#{inc_id}"},
+                            photo=snapshot_path if has_photo else None,
                         )
-                        if snapshot_path and os.path.exists(snapshot_path):
-                            print(f"[Tripwire Engine] Sending photo alert to Telegram: {snapshot_path}")
-                            sent = telegram_notifier.send_photo_alert(snapshot_path, caption)
-                            print(f"[Tripwire Engine] Telegram photo alert sent: {sent}")
-                        else:
-                            telegram_notifier.send_alert(caption)
+                        print(f"[Tripwire Engine] Telegram USB alert sent: {sent}")
                 except Exception as e:
                     print(f"[Tripwire Engine] Telegram alert failed: {e}")
 
@@ -256,17 +253,14 @@ def _process_scanner_loop():
 
                         if _telegram_available:
                             try:
-                                msg = (
-                                    f"⚠️ *SECURITY ALERT: ROGUE PROCESS*\n\n"
-                                    f"Process: `{name}` (PID: `{pid}`)\n"
-                                    f"Reason: {reason}\n"
-                                    f"Severity: {severity.upper()}\n"
-                                    f"Incident ID: #{inc_id}"
+                                telegram_notifier.notify(
+                                    "Rogue Process Detected", reason,
+                                    severity="critical" if str(severity).lower() == "critical" else "warning",
+                                    category="Security",
+                                    fields={"Process": name, "PID": pid, "Severity": str(severity).upper(),
+                                            "Incident": f"#{inc_id}"},
+                                    photo=snapshot_path or None,
                                 )
-                                if snapshot_path:
-                                    telegram_notifier.send_photo_alert(snapshot_path, msg)
-                                else:
-                                    telegram_notifier.send_alert(msg)
                             except Exception as e:
                                 print(f"[Tripwire Engine] Telegram alert failed: {e}")
 
@@ -324,12 +318,13 @@ def _after_hours_sentry_loop():
 
                     if _telegram_available and snapshot_path:
                         try:
-                            telegram_notifier.send_photo_alert(
-                                snapshot_path,
-                                f"🚨 *SECURITY BREACH: AFTER-HOURS ACCESS*\n\n"
-                                f"Workstation activity detected at `{now.strftime('%I:%M:%S %p')}`.\n"
-                                f"Activity: {shared.context_current_activity}\n"
-                                f"Incident ID: #{inc_id}\n\nPhoto of current user attached."
+                            telegram_notifier.notify(
+                                "After-Hours Access", "Photo of current user attached.",
+                                severity="critical", category="Security",
+                                fields={"Time": now.strftime('%I:%M:%S %p'),
+                                        "Activity": shared.context_current_activity,
+                                        "Incident": f"#{inc_id}"},
+                                photo=snapshot_path,
                             )
                         except Exception as e:
                             print(f"[Tripwire Engine] Telegram alert failed: {e}")

@@ -12,6 +12,9 @@ set "PY=python"
 if exist "venv\Scripts\pythonw.exe" set "PYW=venv\Scripts\pythonw.exe"
 if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python.exe"
 
+:: Boot mode: keep sentry/tripwire daemons alive even if the HUD window is closed
+set "ALFRED_EXIT_ON_UI_CLOSE=false"
+
 :: Start Alfred backend + frontend in a hidden window
 start /min "" %PYW% web\app.py
 

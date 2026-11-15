@@ -66,22 +66,22 @@ OS_CHECK_INTERVAL = int(os.getenv("STUDY_OS_CHECK_INTERVAL", "8"))
 
 PHONE_SCOLDS = [
     f"Master {USER_NAME}, I can see that phone in your hand. Whatever it is, it can wait. Focus on the task ahead.",
-    f"Sir, I distinctly spotted you reaching for your phone. That is not part of our study agenda.",
+    "Sir, I distinctly spotted you reaching for your phone. That is not part of our study agenda.",
     f"Put the phone down, Master {USER_NAME}. You activated this protocol for a reason.",
-    f"I see you, sir. The phone goes down, or the productivity goes down. Your choice.",
+    "I see you, sir. The phone goes down, or the productivity goes down. Your choice.",
     f"Master {USER_NAME}, that device in your hand is the enemy of progress right now. Set it aside.",
-    f"Sir, the phone. I can see it. You know what you need to do.",
+    "Sir, the phone. I can see it. You know what you need to do.",
     f"Need I remind you, Master {USER_NAME}? Every minute on that phone is a minute stolen from your goals.",
-    f"I am watching, sir. Put the phone away and get back to it.",
+    "I am watching, sir. Put the phone away and get back to it.",
 ]
 
 SCREEN_SCOLDS = [
     f"Master {USER_NAME}, that does not look like study material to me. I strongly suggest you get back on track.",
-    f"Sir, I took a look at your screen. That content is not going to help you pass any exams.",
+    "Sir, I took a look at your screen. That content is not going to help you pass any exams.",
     f"I see entertainment on your screen, Master {USER_NAME}. Shall I remind you why you activated this protocol?",
-    f"That is not productive content, sir. You are better than this. Refocus.",
+    "That is not productive content, sir. You are better than this. Refocus.",
     f"Master {USER_NAME}, your screen tells me you have drifted. Come back to your work.",
-    f"Sir, I believe you opened that for study purposes, but what I see tells a different story. Back to work.",
+    "Sir, I believe you opened that for study purposes, but what I see tells a different story. Back to work.",
 ]
 
 APP_WARNING_LINES = [
@@ -102,27 +102,27 @@ APP_KILLED_LINES = [
 
 LOCKDOWN_ENGAGE_LINES = [
     f"Lockdown engaged. All distracting applications will be terminated on sight, Master {USER_NAME}. No mercy.",
-    f"Hard lock activated, sir. Any non-study application will be killed immediately. You asked for this.",
+    "Hard lock activated, sir. Any non-study application will be killed immediately. You asked for this.",
     f"Lockdown mode is now active, Master {USER_NAME}. Zero tolerance for distractions.",
-    f"Understood, sir. Lockdown engaged. Nothing gets through.",
+    "Understood, sir. Lockdown engaged. Nothing gets through.",
 ]
 
 LOCKDOWN_DISENGAGE_LINES = [
     f"Lockdown disengaged, Master {USER_NAME}. Returning to standard monitoring.",
-    f"Soft mode restored, sir. I will warn before closing apps again.",
+    "Soft mode restored, sir. I will warn before closing apps again.",
     f"Lockdown lifted. Normal protocol resumed, Master {USER_NAME}.",
 ]
 
 HARDCORE_ENGAGE_LINES = [
     f"Hardcore mode engaged. No warnings. No mercy. Distracting apps will be annihilated on sight, Master {USER_NAME}.",
-    f"Zero tolerance activated, sir. I will not ask twice. Anything off-task dies instantly.",
+    "Zero tolerance activated, sir. I will not ask twice. Anything off-task dies instantly.",
     f"Hardcore protocol is live, Master {USER_NAME}. This is the version of you that gets things done.",
-    f"No warnings mode active, sir. You wanted this. Now earn it.",
+    "No warnings mode active, sir. You wanted this. Now earn it.",
 ]
 
 HARDCORE_DISENGAGE_LINES = [
     f"Hardcore mode disengaged, Master {USER_NAME}. Returning to standard 15-second warnings.",
-    f"Soft mode restored, sir. I will give you fair warning before closing applications.",
+    "Soft mode restored, sir. I will give you fair warning before closing applications.",
     f"Understood. Hardcore mode off. Normal monitoring resumed, Master {USER_NAME}.",
 ]
 
@@ -136,14 +136,14 @@ HARDCORE_KILLED_LINES = [
 
 MOTIVATION_LINES = [
     f"You are doing well, Master {USER_NAME}. Stay focused and the results will follow.",
-    f"Keep it up, sir. Discipline is the bridge between goals and accomplishment.",
+    "Keep it up, sir. Discipline is the bridge between goals and accomplishment.",
     f"I am impressed by your dedication, Master {USER_NAME}. Carry on.",
-    f"Excellent focus, sir. This is the version of yourself that achieves great things.",
+    "Excellent focus, sir. This is the version of yourself that achieves great things.",
     f"Steady progress, Master {USER_NAME}. Remember, consistency beats intensity.",
-    f"You have been focused for a while now, sir. That takes real discipline. Well done.",
+    "You have been focused for a while now, sir. That takes real discipline. Well done.",
     f"Your future self will thank you for this effort, Master {USER_NAME}. Keep going.",
-    f"Sir, just a reminder. You are building something great right now. Stay the course.",
-    f"The hardest part is sitting down and starting. You have already done that, sir. Keep pushing.",
+    "Sir, just a reminder. You are building something great right now. Stay the course.",
+    "The hardest part is sitting down and starting. You have already done that, sir. Keep pushing.",
     f"Master {USER_NAME}, focus is a muscle. And yours is getting stronger today.",
 ]
 
@@ -276,7 +276,7 @@ def _pomodoro_loop():
                     speak_msg = f"Quick eye break, Master {USER_NAME}. Look at something 20 feet away for 20 seconds. Your eyes need it."
                     eye_break_timer = 0
                 elif hydration_timer >= HYDRATION_INTERVAL:
-                    speak_msg = f"Hydration check, sir. Take a sip of water. A hydrated brain is a focused brain."
+                    speak_msg = "Hydration check, sir. Take a sip of water. A hydrated brain is a focused brain."
                     hydration_timer = 0
             
             # Broadcast state every second
@@ -505,7 +505,7 @@ def _vision_watcher_loop():
                     person_missing_alerted = True
                     if _telegram_available:
                         try:
-                            telegram_notifier.send_alert(f"⚠️ Focus Mode: Absence detected! {scold}")
+                            telegram_notifier.notify("Absence Detected", scold, severity="warning", category="Focus")
                         except Exception:
                             pass
                     # Skip drowsiness/distraction checks if person is absent
@@ -530,7 +530,7 @@ def _vision_watcher_loop():
                             drowsy_start_time = None # Reset
                             if _telegram_available:
                                 try:
-                                    telegram_notifier.send_alert(f"😴 Focus Mode: Sleep detected! {scold}")
+                                    telegram_notifier.notify("Sleep Detected", scold, severity="warning", category="Focus")
                                 except Exception:
                                     pass
                     else:
@@ -553,7 +553,7 @@ def _vision_watcher_loop():
                     last_scold_time = now
                     if _telegram_available:
                         try:
-                            telegram_notifier.send_alert(f"📱 Focus Mode: Device detected! {scold}")
+                            telegram_notifier.notify("Device Detected", scold, severity="warning", category="Focus")
                         except Exception:
                             pass
 
@@ -633,7 +633,7 @@ def _screen_watcher_loop():
                     # Push to phone too
                     if _telegram_available:
                         try:
-                            telegram_notifier.send_alert(f"🖥️ Focus Mode: Distraction detected on screen! {scold}")
+                            telegram_notifier.notify("Screen Distraction", scold, severity="warning", category="Focus")
                         except Exception:
                             pass
 
@@ -775,7 +775,7 @@ def activate():
                 json={"context_uri": playlist_uri},
                 timeout=5
             )
-            print(f"[Focus Mode] Auto Lo-Fi: Started study playlist.")
+            print("[Focus Mode] Auto Lo-Fi: Started study playlist.")
     except Exception as e:
         print(f"[Focus Mode] Auto Lo-Fi failed (non-critical): {e}")
 
@@ -836,19 +836,38 @@ def deactivate(speak: bool = False):
                 items = [f"{k} ({v} times)" for k,v in breakdown.items()]
                 breakdown_str = f"Specific Distractions caught: {', '.join(items)}."
 
-        prompt = f"""You are Alfred, a loyal AI butler. Master {USER_NAME} just finished a study session with Focus Mode.
-Session length: {elapsed_minutes} minutes.
-Distractions detected (phone or off-topic browsing): {distractions}.
-{breakdown_str}
-Pomodoro cycles completed: {cycles}.
+        import briefing_engine
+        collected = (f"[SESSION] {elapsed_minutes} minutes, {cycles} pomodoro cycle(s), "
+                     f"{distractions} distraction(s) detected (phone or off-topic browsing).")
+        if breakdown_str:
+            collected += f"\n[DISTRACTIONS] {breakdown_str}"
+        system = (
+            f"You are Alfred, a loyal AI butler. Master {USER_NAME} just finished a Focus Mode study session. "
+            "Address the user as 'sir'.\n"
+            "The session data has ALREADY been collected and appears in the user message inside <collected_data>.\n"
+            "Rules:\n"
+            "- ONLY facts from the data. Zero hallucination.\n"
+            "- If distractions are 0 and the time is good, praise them. If distractions are high, give brief "
+            "motivational advice and name the main distraction. If the time is very short, offer encouragement.\n"
+            "- At most 3 sentences, spoken format, professional and supportive.\n"
+            "- No markdown, emojis, bullets, or headers.\n"
+            "- Use the honorific no more than 2 times."
+        )
+        user_msg = f"Give the post-session report.\n<collected_data>\n{collected}\n</collected_data>"
 
-If distractions are 0 and time is good, praise them.
-If distractions are high, give them constructive, motivational advice and specifically call out their main distraction from the breakdown.
-If time is very short, ask if they felt unmotivated and offer a word of encouragement.
-Keep it under 3 sentences, be professional and supportive, spoken format."""
-        
-        res = llm_engine.chat(messages=[{'role': 'user', 'content': prompt}], options={'temperature': 0.6, 'num_predict': 100})
-        briefing = res['message']['content'].strip()
+        def _complete(messages):
+            res = llm_engine.chat(messages=messages, options={'temperature': 0.6, 'num_predict': 120})
+            _complete.model = res.get('model') or getattr(_complete, 'model', '')
+            return res['message']['content']
+
+        def _fallback():
+            line = f"Session complete, sir. {elapsed_minutes} minutes, {cycles} pomodoro cycle(s)"
+            return line + (f", {distractions} distraction(s) caught." if distractions else ", no distractions.")
+
+        briefing = briefing_engine.run_digest(
+            "focus", system, user_msg, collected, "sir", ["SESSION"] + (["DISTRACTIONS"] if breakdown_str else []),
+            _complete, _fallback,
+        ).text
         print(f"[Focus Mode] Post-Study Report:\n{briefing}")
         
         # Save to DB
@@ -857,12 +876,11 @@ Keep it under 3 sentences, be professional and supportive, spoken format."""
             
         if _telegram_available:
             try:
-                msg = f"📊 Focus Mode SESSION ENDED\n\n"
-                msg += f"⏱ Time: {elapsed_minutes} minutes\n"
-                msg += f"🍅 Pomodoros: {cycles}\n"
-                msg += f"❌ Distractions: {distractions}\n\n"
-                msg += f"🤖 Alfred says:\n{briefing}"
-                telegram_notifier.send_alert(msg)
+                telegram_notifier.notify(
+                    "Focus Session Ended", briefing, severity="success", category="Focus",
+                    fields={"Time": f"{elapsed_minutes} min", "Pomodoros": cycles,
+                            "Distractions": distractions},
+                )
             except Exception:
                 pass
             

@@ -31,7 +31,11 @@ def _get_st_model():
         try:
             from sentence_transformers import SentenceTransformer
             logger.info(f"[Memory] Loading embedding model '{_st_model_name}' (first use)...")
-            _st_model = SentenceTransformer(_st_model_name)
+            try:
+                # The cached copy loads in under a second; asking the Hub first costs ~9s at boot
+                _st_model = SentenceTransformer(_st_model_name, local_files_only=True)
+            except Exception:
+                _st_model = SentenceTransformer(_st_model_name)
             logger.info(f"[Memory] Embedding model loaded. Dimension: {EMBED_DIM}")
         except ImportError:
             logger.error("[Memory] sentence-transformers not installed. Run: pip install sentence-transformers")

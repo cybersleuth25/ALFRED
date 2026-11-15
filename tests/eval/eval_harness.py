@@ -91,7 +91,7 @@ def install(patcher, mock_llm=True):
 
     real_confirm = core_tools.handle_confirmation_reply
 
-    def handle_confirmation_reply(text):
+    def handle_confirmation_reply(text, *args, **kwargs):
         reply = real_confirm(text)
         if reply is not None:
             rec.routes.append("confirmed" if rec.confirm_runs else "cancelled")
@@ -212,7 +212,7 @@ def matches(case: dict, rec: Recorder):
     actual = outcome_of(rec)
     expect = case["expect"]
     if expect == "none":
-        ok = not rec.calls and actual in ("route:chat", "route:canned")
+        ok = not rec.calls and actual in ("route:chat", "route:canned", "route:ignore_talk")
     else:
         ok = actual == expect
     want_args = case.get("args")

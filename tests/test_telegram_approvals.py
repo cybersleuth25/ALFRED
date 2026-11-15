@@ -207,10 +207,10 @@ def test_notifier_reuses_one_live_loop(monkeypatch, tmp_path):
     loops = []
 
     class FakeBot:
-        async def send_message(self, chat_id, text):
+        async def send_message(self, chat_id, text, **kw):
             loops.append(asyncio.get_running_loop())
 
-        async def send_photo(self, chat_id, photo, caption):
+        async def send_photo(self, chat_id, photo, caption, **kw):
             loops.append(asyncio.get_running_loop())
 
     photo = tmp_path / "shot.png"

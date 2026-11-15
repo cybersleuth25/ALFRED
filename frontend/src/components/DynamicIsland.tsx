@@ -1,5 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowsInLineHorizontal,
+  ArrowsOutLineHorizontal,
+  Bug,
+  CaretLeft,
+  CaretUp,
+  CursorClick,
+  Ear,
+  EarSlash,
+  LockOpen,
+  Monitor,
+  MoonStars,
+  MusicNote,
+  Pause,
+  Person,
+  Play,
+  ShieldCheck,
+  Timer,
+  X,
+} from "@phosphor-icons/react";
 import ButlerMascot from "./ButlerMascot";
+import Core from "../ui/Core";
 import type { BotMood } from "../mascot/butlerBot";
 
 // Coucou-style notch for Alfred.
@@ -15,6 +36,8 @@ export interface PendingApproval {
   summary: string;
   expires_in: number;
   can_always?: boolean;
+  /** Increases with every new request, so two identical requests are still told apart */
+  id?: number;
 }
 
 /** A reminder or sentry alert from the event stream: the notch peeks, the butler may step out */
@@ -32,6 +55,14 @@ export interface DynamicIslandProps {
   sentryActive?: boolean;
   approval?: PendingApproval | null;
   alert?: NotchAlert | null;
+  /** Alfred's sentence is frozen mid-word; the notch shows a resume button instead of pause */
+  paused?: boolean;
+  onTogglePause?: () => void;
+  /** Live focus / meeting state from the event stream, so the notch reacts at once instead of on its next poll */
+  focusState?: { active: boolean; phase: string; remaining: number } | null;
+  meetingState?: { active: boolean; elapsed_seconds: number; title?: string } | null;
+  /** The pending approval ran out of time (the backend drops it silently) */
+  onApprovalExpire?: () => void;
   /** Rendered inside the frameless desktop window (desktop_island.py) */
   standalone?: boolean;
   onClose?: () => void;
@@ -113,21 +144,23 @@ const BOT_SPOT = {
 const SPRING = "cubic-bezier(0.3, 1.25, 0.4, 1)";
 const SETTLE = "cubic-bezier(0.4, 0, 0.2, 1)";
 const PERSONAS = [
-  { id: "alfred", label: "Alfred", col: "#d4a956" },
-  { id: "jarvis", label: "Jarvis", col: "#00e5ff" },
-  { id: "friday", label: "Friday", col: "#ff3b30" },
+  { id: "alfred", label: "Alfred", col: "#cfa85e" },
+  { id: "jarvis", label: "Jarvis", col: "#72c6d9" },
+  { id: "friday", label: "Friday", col: "#ec6a79" },
 ];
 
 const CSS = `
-.ci { --ink:#f5f6f8; --dim:#9398a1; --dim3:#6b7079; --card:#141518; --flat:#0e0f11; font-family: system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+.ci { --dim:var(--ink-2); --dim3:var(--ink-3); --card:var(--surface); --flat:var(--bg-sunken); font-family: "Geist Variable", system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif; }
 .ci .view { position:absolute; inset:0; opacity:0; transform: translateY(-4px) scale(.985); transition: opacity .16s ease-in, transform .16s ease-in; pointer-events:none; }
 .ci .view.on { opacity:1; transform:none; transition: opacity .3s ease-out .16s, transform .3s ${SPRING} .16s; pointer-events:auto; }
-.ci .pill { height:28px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.14); color:var(--ink); font:600 11px/1 system-ui,"Segoe UI",sans-serif; padding:0 11px; display:inline-flex; align-items:center; gap:6px; transition: transform .2s ${SPRING}, background .18s, border-color .18s; white-space:nowrap; }
-.ci .pill:hover { background:#17181c; border-color:rgba(255,255,255,.24); transform: translateY(-1px); }
+.ci .pill { height:28px; border-radius:999px; background:var(--flat); border:1px solid var(--line-strong); color:var(--ink); font:500 11px/1 "Geist Variable",system-ui,"Segoe UI",sans-serif; padding:0 9px; display:inline-flex; align-items:center; gap:5px; transition: transform .2s ${SPRING}, background .18s, border-color .18s; white-space:nowrap; }
+.ci .pill:hover { background:var(--surface-2); border-color:color-mix(in oklab, var(--accent) 45%, transparent); transform: translateY(-1px); }
 .ci .pill:active { transform: scale(.96); }
-.ci .pill.primary { background:var(--accent); border-color:transparent; color:#0b0b0d; }
+.ci .pill.primary { background:var(--accent); border-color:transparent; color:var(--accent-ink); }
 .ci .round { width:22px; height:22px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.12); color:var(--dim3); display:grid; place-items:center; font-size:11px; }
 .ci .round:hover { color:var(--ink); }
+.ci .round.on, .ci .pill.on { color:var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
+.ci .pill:disabled { opacity:.55; pointer-events:none; }
 @keyframes ci-eq { 0%,100% { transform: scaleY(.3) } 50% { transform: scaleY(1) } }
 @keyframes ci-rec { 0%,100% { opacity:1 } 50% { opacity:.3 } }
 .ci .rec { animation: ci-rec 1.6s ease-in-out infinite; }
@@ -151,6 +184,11 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   sentryActive = false,
   approval = null,
   alert = null,
+  paused = false,
+  onTogglePause,
+  focusState = null,
+  meetingState = null,
+  onApprovalExpire,
   standalone = false,
   onClose,
 }) => {
@@ -243,10 +281,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   };
 
   const leaveTimer = useRef<number | undefined>(undefined);
+  const [approvalDeadline, setApprovalDeadline] = useState(0);
+  const lastShape = useRef("");
   const prevOrb = useRef(orbState);
 
   const accent = persona.color || "#d4a956";
   const honorific = persona.name === "friday" ? "boss" : "sir";
+  // Alfred is a butler and keeps his mascot; Jarvis and Friday are the core itself
+  const isAlfred = persona.name.toLowerCase() === "alfred";
 
   const handleClose = () => {
     if (standalone && window.pywebview?.api?.close) {
@@ -265,6 +307,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const musicPos = music && musicDur ? Math.min(musicDur, (music.progress_ms ?? 0) + (music.playing ? since(music.at) * 1000 : 0)) : 0;
   const meetingElapsed = meeting?.active ? Math.round(meeting.elapsed_seconds + since(meeting.at)) : 0;
   const failing = health ? health.checks.filter((c) => !c.ok) : [];
+  const approvalKey = approval ? approval.id ?? approval.summary : null;
+  const approvalLeft = approval && approvalDeadline ? Math.max(0, Math.round((approvalDeadline - now) / 1000)) : approval?.expires_in ?? 0;
 
   const activities: Activity[] = [];
   if (approval) activities.push({ kind: "approval" });
@@ -288,7 +332,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       : latestTranscript && (recentCaption || orbState === "speaking")
       ? latestTranscript
       : music?.playing
-      ? `♪ ${music.song} — ${music.artist}`
+      ? `${music.song}, ${music.artist}`
       : approval
       ? "Something needs your approval."
       : greeting(honorific));
@@ -393,8 +437,37 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
+  // Live state from the event stream beats the 6 s poll: a session that just started shows now
+  useEffect(() => {
+    if (focusState) applyFocus(focusState);
+  }, [focusState, applyFocus]);
+  useEffect(() => {
+    if (meetingState) setMeeting({ ...meetingState, at: Date.now() });
+  }, [meetingState]);
+
+  // The approval's countdown runs from the moment it arrived, and takes the card down at zero
+  useEffect(() => {
+    if (!approval) {
+      setApprovalDeadline(0);
+      return;
+    }
+    const t = Date.now();
+    setApprovalDeadline(t + Math.max(0, approval.expires_in) * 1000);
+    setNow(t);
+  }, [approvalKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (approval && approvalDeadline && now >= approvalDeadline) onApprovalExpire?.();
+  }, [approval, approvalDeadline, now, onApprovalExpire]);
+
+  // A reply shown in the notch (screen read, typed answer) steps aside after a while
+  useEffect(() => {
+    if (!reply) return;
+    const id = window.setTimeout(() => setReply(null), 15_000);
+    return () => window.clearTimeout(id);
+  }, [reply]);
+
   // One-second tick while a clock is running
-  const ticking = !!(music?.playing || meeting?.active || focus?.active);
+  const ticking = !!(music?.playing || meeting?.active || focus?.active || approval);
   useEffect(() => {
     if (!ticking) return;
     const id = window.setInterval(() => setNow(Date.now()), 1000);
@@ -430,9 +503,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   }, [orbState, latestTranscript]);
 
   // ── Desktop butler: steps out onto the desktop to fetch you, hops back after ~6 s ──
-  const butlerCtx = useRef({ enabled: desktopButler, accent, open, approval: approval?.summary ?? null });
+  const butlerCtx = useRef({ enabled: desktopButler && isAlfred, accent, open, approval: approval?.summary ?? null });
   useEffect(() => {
-    butlerCtx.current = { enabled: desktopButler, accent, open, approval: approval?.summary ?? null };
+    butlerCtx.current = { enabled: desktopButler && isAlfred, accent, open, approval: approval?.summary ?? null };
   });
   const stepOut = useCallback(
     (reason: string) => {
@@ -468,14 +541,16 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   useEffect(() => {
     if (!approval) return;
     setApprovalCard(stepOut("approval") ? null : approval.summary);
-  }, [approval?.summary]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [approvalKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Reminders and sentry alerts peek in the notch (and the butler steps out) ──
   useEffect(() => {
     if (!alert) return;
-    setPeek(alert.text);
+    const reminder = alert.kind === "reminder";
+    setPeek(reminder ? `Reminder: ${alert.text}` : alert.text);
+    setReply(null);
     stepOut(alert.kind);
-    const id = window.setTimeout(() => setPeek(null), 7000);
+    const id = window.setTimeout(() => setPeek(null), reminder ? 12_000 : 7000);
     return () => window.clearTimeout(id);
   }, [alert?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -518,6 +593,10 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       if (!el || !api?.set_shape) return;
       const r = el.getBoundingClientRect();
       const radius = parseFloat(getComputedStyle(el).borderBottomLeftRadius) || 0;
+      // This runs every frame; the call into Python is only worth making while the notch is moving
+      const shape = [r.left, r.top, r.width, r.height, radius].map((v) => Math.round(v * 2) / 2).join(",");
+      if (shape === lastShape.current) return;
+      lastShape.current = shape;
       api.set_shape(r.left, r.top, r.width, r.height, radius, r.height < 2);
     };
     raf = requestAnimationFrame(tick);
@@ -576,8 +655,13 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const decide = async (decision: "confirm" | "cancel" | "always") => {
     setBusy(decision);
     try {
-      const d = await (await post("/api/approval", { decision })).json();
+      const r = await post("/api/approval", { decision });
+      const d = await r.json();
       if (d.result) setReply(String(d.result).slice(0, 220));
+      else if (r.status === 409) {
+        setReply("That request had already been answered or timed out.");
+        onApprovalExpire?.();
+      } else if (!r.ok) setReply("That didn't go through.");
     } catch {
       setReply("That didn't go through.");
     } finally {
@@ -586,6 +670,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   };
 
   const quick = async (key: string, fn: () => Promise<unknown>) => {
+    if (busy) return; // one at a time: a second click on Debrief would start it speaking again
     setBusy(key);
     try {
       await fn();
@@ -597,7 +682,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   };
 
   // Bot transform: canvas is BOT_CANVAS px; the drawn body is ~60% of it
-  const botScale = spot.d / 0.6 / BOT_CANVAS;
+  const botScale = spot.d / (isAlfred ? 0.6 : 0.92) / BOT_CANVAS;
   const glowSize = spot.d * 2.2;
   const screen = (mode: string) =>
     post("/api/screen/copilot", { query: "Analyze my screen for actionable assistance", mode })
@@ -630,7 +715,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       {/* Island */}
       <div
         ref={islandRef}
-        className="group relative mx-auto bg-black/95 backdrop-blur-md border-b border-x border-white/10 shadow-[0_8px_30px_rgba(0,0,0,0.6)]"
+        className="group relative mx-auto border-x border-b border-line-strong bg-sunken shadow-[0_10px_34px_rgba(0,0,0,0.55),inset_0_-1px_0_color-mix(in_oklab,var(--accent)_22%,transparent)]"
         style={{
           width: size.w,
           height: size.h,
@@ -673,7 +758,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 className="w-4 h-4 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/15 transition-all opacity-0 group-hover:opacity-100 shrink-0 text-[10px]"
                 title="Remove / Hide Notch"
               >
-                ✕
+                <X size={11} weight="bold" />
               </button>
             </div>
           </div>
@@ -685,7 +770,20 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>{persona.display_name}</span>
                 <span className="text-[10px] uppercase tracking-[.14em]" style={{ color: accent }}>{mood === "talking" ? "speaking" : mood}</span>
                 <div className="ml-auto flex items-center gap-1.5">
-                  {sentryActive && <span className="text-[10.5px] text-rose-300">⛨</span>}
+                  {sentryActive && <ShieldCheck size={13} weight="fill" className="text-ok" aria-label="Sentry is watching" />}
+                  {onTogglePause && (orbState === "speaking" || paused) && (
+                    <button
+                      className={`round ${paused ? "on" : ""}`}
+                      title={paused ? "Resume speaking" : "Pause speaking"}
+                      aria-label={paused ? "Resume speaking" : "Pause speaking"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePause();
+                      }}
+                    >
+                      {paused ? <Play size={10} weight="fill" /> : <Pause size={10} weight="fill" />}
+                    </button>
+                  )}
                   {PERSONAS.map((p) => (
                     <button
                       key={p.id}
@@ -698,26 +796,26 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   {trusted > 0 && (
                     <button
                       className="round ml-1 !w-auto px-2 text-[10px]"
-                      title={`${trusted} command(s) trusted with "Always" — click to forget them`}
+                      title={`${trusted} command(s) trusted with "Always". Click to forget them`}
                       onClick={(e) => {
                         e.stopPropagation();
                         post("/api/approval/forget", {}).then(() => setTrusted(0));
                       }}
                     >
-                      🔓 {trusted}
+                      <LockOpen size={11} /> {trusted}
                     </button>
                   )}
                   <button
-                    className={`round ml-1 ${openOnHover ? "!text-cyan-300 !border-cyan-500/50" : ""}`}
+                    className={`round ml-1 ${openOnHover ? "on" : ""}`}
                     title={openOnHover ? "Opens on hover (click to require a click)" : "Opens on click (click to open on hover)"}
                     onClick={(e) => {
                       e.stopPropagation();
                       toggleOpenOnHover();
                     }}
                   >
-                    {openOnHover ? "◉" : "○"}
+                    <CursorClick size={12} weight={openOnHover ? "fill" : "regular"} />
                   </button>
-                  {standalone && (
+                  {standalone && isAlfred && (
                     <button
                       className={`round ml-1 ${desktopButler ? "!border-amber-200/40" : "grayscale opacity-50"}`}
                       title={
@@ -730,7 +828,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                         toggleDesktopButler();
                       }}
                     >
-                      🎩
+                      <Person size={12} weight="fill" />
                     </button>
                   )}
                   <button
@@ -741,9 +839,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                       handleClose();
                     }}
                   >
-                    ✕
+                    <X size={11} weight="bold" />
                   </button>
-                  <button className="round ml-0.5" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}>⌃</button>
+                  <button className="round ml-0.5" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
                 </div>
               </div>
 
@@ -758,14 +856,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                       </span>
                     )}
                     {focus?.active && (
-                      <span className="chip" title={`Focus — ${focus.phase}`}>
-                        <FocusRing frac={focusTotal.total ? 1 - focusLeft / focusTotal.total : 0} color={focus.phase === "focus" ? "#fcd34d" : "#86efac"} />
-                        <span className="tabular-nums text-amber-200">{focusClock}</span>
+                      <span className="chip" title={`Focus: ${focus.phase}`}>
+                        <FocusRing frac={focusTotal.total ? 1 - focusLeft / focusTotal.total : 0} color={focus.phase === "focus" ? accent : "var(--ok)"} />
+                        <span className="tabular-nums" style={{ color: "var(--ink)" }}>{focusClock}</span>
                       </span>
                     )}
                     {music?.playing && (
-                      <span className="chip min-w-0" title={`${music.song} — ${music.artist}`}>
-                        <span style={{ color: accent }}>♪</span>
+                      <span className="chip min-w-0" title={`${music.song}, ${music.artist}`}>
+                        <MusicNote size={11} weight="fill" style={{ color: accent }} />
                         <span className="truncate max-w-[130px]">{music.song}</span>
                         {musicDur > 0 && (
                           <>
@@ -803,37 +901,43 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   placeholder={`Ask ${persona.display_name}…`}
-                  className="flex-1 h-8 px-3.5 rounded-full outline-none text-[12.5px] placeholder:text-[#6b7079]"
-                  style={{ background: "var(--flat)", border: "1px solid rgba(255,255,255,.14)", color: "var(--ink)" }}
+                  className="flex-1 h-8 px-3.5 rounded-full outline-none text-[12.5px] placeholder:text-ink-3 focus:border-[color-mix(in_oklab,var(--accent)_55%,transparent)]"
+                  style={{ background: "var(--flat)", border: "1px solid var(--line-strong)", color: "var(--ink)" }}
                 />
                 <button type="submit" className="pill primary" style={{ height: 32 }} disabled={sending || !input.trim()}>
                   {sending ? "…" : "Ask"}
                 </button>
               </form>
 
-              <div className="flex items-center gap-1.5 overflow-hidden">
+              <div className="flex items-center gap-1 overflow-hidden">
                 <button
                   type="button"
-                  className={`pill ${idleCapsule ? "!border-cyan-500/60 !text-cyan-300" : ""}`}
+                  className={`pill ${idleCapsule ? "on" : ""}`}
                   onClick={toggleIdleCapsule}
                   title={idleCapsule ? "Mini-Capsule on idle is enabled (click for Auto-Hug)" : "Auto-Hug width enabled (click for Mini-Capsule)"}
                 >
-                  {idleCapsule ? "💊 Mini Capsule" : "↔ Auto-Hug"}
+                  {idleCapsule ? <ArrowsInLineHorizontal size={13} /> : <ArrowsOutLineHorizontal size={13} />}
+                  {idleCapsule ? "Capsule" : "Fit text"}
                 </button>
                 <button className="pill" onClick={() => quick("screen", () => screen("general"))}>
-                  {busy === "screen" ? "Looking…" : "👁 Screen"}
+                  <Monitor size={13} />
+                  {busy === "screen" ? "Looking…" : "Screen"}
                 </button>
                 <button className="pill" onClick={() => quick("debug", () => screen("debug"))}>
-                  {busy === "debug" ? "Reading…" : "⚡ Debug"}
+                  <Bug size={13} />
+                  {busy === "debug" ? "Reading…" : "Debug"}
                 </button>
                 <button className="pill" onClick={() => quick("ear", () => post("/api/acoustic/toggle", { enabled: !earOn }).then((r) => r.json()).then((d) => setEarOn(!!d.active)))}>
-                  {earOn ? "🎧 Ear on" : "🔇 Ear"}
+                  {earOn ? <Ear size={13} weight="fill" /> : <EarSlash size={13} />}
+                  {earOn ? "Ear on" : "Ear"}
                 </button>
-                <button className="pill" onClick={() => quick("focus", () => post("/api/focus/toggle", { action: "toggle" }).then(() => fetch("/api/focus/status")).then((r) => r.json()).then(setFocus))}>
-                  ⏱ {focus?.active ? focusClock : "Focus"}
+                <button className="pill" onClick={() => quick("focus", () => post("/api/focus/toggle", { action: "toggle" }).then(() => fetch("/api/focus/status")).then((r) => r.json()).then(applyFocus))}>
+                  <Timer size={13} />
+                  {focus?.active ? focusClock : "Focus"}
                 </button>
                 <button className="pill" onClick={() => quick("debrief", () => post("/api/debrief/run", { speak: true }).then((r) => r.json()).then((d) => setReply(d.spoken_text ?? "Debrief delivered.")))}>
-                  {busy === "debrief" ? "Preparing…" : "🌙 Debrief"}
+                  <MoonStars size={13} />
+                  {busy === "debrief" ? "Preparing…" : "Debrief"}
                 </button>
               </div>
             </div>
@@ -843,12 +947,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
           <div className={`view ${mode === "expanded" && view === "health" ? "on" : ""}`}>
             <div className="h-full flex flex-col gap-2 pl-[140px] pr-4 pt-3 pb-3">
               <div className="flex items-center gap-2 h-5">
-                <button className="round" title="Back" onClick={(e) => { e.stopPropagation(); setHealthOpen(false); }}>‹</button>
+                <button className="round" title="Back" onClick={(e) => { e.stopPropagation(); setHealthOpen(false); }}><CaretLeft size={11} weight="bold" /></button>
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>House checks</span>
                 <span className="text-[10px] uppercase tracking-[.14em] text-amber-300">
                   {failing.length} issue{failing.length === 1 ? "" : "s"}
                 </span>
-                <button className="round ml-auto" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}>⌃</button>
+                <button className="round ml-auto" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
               </div>
               <ul className="flex-1 min-h-0 overflow-auto flex flex-col gap-1.5 pr-1">
                 {failing.map((c) => (
@@ -856,11 +960,11 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                     <p className="text-[12px] leading-4 truncate">
                       <span className="inline-block w-[6px] h-[6px] rounded-full bg-amber-400 mr-1.5 align-middle" />
                       <span className="font-semibold" style={{ color: "var(--ink)" }}>{c.label}</span>
-                      {c.detail && <span style={{ color: "var(--dim)" }}> — {c.detail}</span>}
+                      {c.detail && <span style={{ color: "var(--dim)" }}>: {c.detail}</span>}
                     </p>
                     {c.fix && (
                       <p className="text-[11px] leading-4 truncate pl-3" style={{ color: accent }} title={c.fix}>
-                        → {c.fix}
+                        Fix: {c.fix}
                       </p>
                     )}
                   </li>
@@ -874,7 +978,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             <div className="h-full flex flex-col justify-center gap-2.5 pl-[132px] pr-4 py-3.5">
               <div className="flex items-center gap-2">
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>May I proceed, {honorific}?</span>
-                <span className="ml-auto text-[10.5px] tabular-nums" style={{ color: "var(--dim3)" }}>{approval?.expires_in ?? 0}s</span>
+                <span className="ml-auto text-[10.5px] tabular-nums" style={{ color: approvalLeft <= 15 ? "#fca5a5" : "var(--dim3)" }}>{approvalLeft}s</span>
                 <button
                   className="round hover:!text-rose-400 hover:!border-rose-400/40"
                   title="Remove / Hide Notch"
@@ -883,9 +987,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                     handleClose();
                   }}
                 >
-                  ✕
+                  <X size={11} weight="bold" />
                 </button>
-                <button className="round" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}>⌃</button>
+                <button className="round" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
               </div>
               <code
                 className="block text-[11.5px] leading-4 rounded-xl px-3 py-2 max-h-[52px] overflow-auto break-all"
@@ -944,7 +1048,19 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          <ButlerMascot mood={mood} size={BOT_CANVAS} accent={accent} interactive={mode !== "hidden"} onClick={() => mode === "compact" && setOpen(true)} />
+          {isAlfred ? (
+            <ButlerMascot mood={mood} size={BOT_CANVAS} accent={accent} interactive={mode !== "hidden"} onClick={() => mode === "compact" && setOpen(true)} />
+          ) : (
+            <button
+              type="button"
+              aria-label={`Open ${persona.display_name}`}
+              tabIndex={mode === "hidden" ? -1 : 0}
+              className="block h-full w-full rounded-full"
+              onClick={() => mode === "compact" && setOpen(true)}
+            >
+              <Core state={orbState} halted={false} paused={paused} connected color={accent} compact />
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -995,7 +1111,7 @@ const CompactActivity: React.FC<{ activity: Activity; orbState: OrbState; accent
       return (
         <span className="eq flex items-center gap-[2.5px] shrink-0">
           {[0, 1, 2, 3].map((i) => (
-            <i key={i} style={{ background: orbState === "listening" ? "#38bdf8" : accent, animationDelay: `${i * 0.13}s` }} />
+            <i key={i} style={{ background: accent, opacity: orbState === "listening" ? 0.7 : 1, animationDelay: `${i * 0.13}s` }} />
           ))}
         </span>
       );
@@ -1008,15 +1124,15 @@ const CompactActivity: React.FC<{ activity: Activity; orbState: OrbState; accent
       );
     case "focus":
       return (
-        <span className="flex items-center gap-1.5 shrink-0" title={`Focus — ${activity.phase}`}>
-          <FocusRing frac={activity.frac} color={activity.phase === "focus" ? "#fcd34d" : "#86efac"} />
-          <span className="text-[10.5px] tabular-nums text-amber-300">{clock(activity.remaining)}</span>
+        <span className="flex items-center gap-1.5 shrink-0" title={`Focus: ${activity.phase}`}>
+          <FocusRing frac={activity.frac} color={activity.phase === "focus" ? accent : "var(--ok)"} />
+          <span className="text-[10.5px] tabular-nums" style={{ color: "var(--ink)" }}>{clock(activity.remaining)}</span>
         </span>
       );
     case "music":
       return <ProgressLine frac={activity.frac} color={accent} width={40} />;
     case "sentry":
-      return <span className="text-[10.5px] text-rose-300 shrink-0">⛨</span>;
+      return <ShieldCheck size={13} weight="fill" className="shrink-0 text-ok" />;
     case "git":
       return (
         <span className="text-[10.5px] shrink-0" style={{ color: "var(--dim)", fontFamily: '"Cascadia Mono", Consolas, monospace' }} title="Uncommitted changes in JARVIS">

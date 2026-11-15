@@ -1,4 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { ArrowClockwise, Check, Copy, Notepad, Record, Stop } from '@phosphor-icons/react';
+import PageHeader from '../../ui/PageHeader';
+import Markdown, { ProseSkeleton } from '../../ui/Markdown';
+import VoiceLine from '../../ui/VoiceLine';
 
 interface MeetingFile {
   filename: string;
@@ -12,324 +17,252 @@ interface MeetingState {
   active: boolean;
   title: string;
   elapsed_seconds: number;
-  frame_count: number;
+  frame_count?: number;
 }
 
 interface MeetingNotetakerProps {
   personaColor: string;
 }
 
-export default function MeetingNotetaker({ personaColor }: MeetingNotetakerProps) {
-  const [meetingState, setMeetingState] = useState<MeetingState>({
-    active: false,
-    title: '',
-    elapsed_seconds: 0,
-    frame_count: 0,
-  });
-  const [titleInput, setTitleInput] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [activeNotes, setActiveNotes] = useState<string>('');
-  const [history, setHistory] = useState<MeetingFile[]>([]);
-  const [selectedMeeting, setSelectedMeeting] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+function mmss(total: number) {
+  const s = Math.max(0, Math.floor(total || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
 
-  // Poll meeting status every 2 seconds
+export default function MeetingNotetaker({ personaColor }: MeetingNotetakerProps) {
+  const reduce = useReducedMotion();
+  const [state, setState] = useState<MeetingState>({ active: false, title: '', elapsed_seconds: 0 });
+  const [title, setTitle] = useState('');
+  const [working, setWorking] = useState<'starting' | 'stopping' | null>(null);
+  const [notes, setNotes] = useState('');
+  const [loadingNote, setLoadingNote] = useState(false);
+  const [history, setHistory] = useState<MeetingFile[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const openSeq = useRef(0); // only the latest note request may fill the page
+
   useEffect(() => {
-    const fetchStatus = async () => {
+    const poll = async () => {
       try {
-        const res = await fetch('/api/meeting/status');
-        if (res.ok) {
-          const data: MeetingState = await res.json();
-          setMeetingState(data);
-          if (data.active && data.title) {
-            setTitleInput(current => current || data.title);
-          }
-        }
+        const r = await fetch('/api/meeting/status');
+        if (!r.ok) return;
+        const d: MeetingState = await r.json();
+        setState(d);
+        if (d.active && d.title) setTitle((t) => t || d.title);
       } catch {
         return;
       }
     };
-
-    fetchStatus();
-    const interval = setInterval(fetchStatus, 2000);
-    return () => clearInterval(interval);
+    poll();
+    const id = window.setInterval(poll, 2000);
+    return () => window.clearInterval(id);
   }, []);
 
-  // Fetch past meetings list
-  const fetchHistory = async () => {
+  useEffect(() => {
+    if (!state.active) return;
+    const id = window.setInterval(() => setState((s) => ({ ...s, elapsed_seconds: s.elapsed_seconds + 1 })), 1000);
+    return () => window.clearInterval(id);
+  }, [state.active]);
+
+  const fetchHistory = useCallback(async () => {
     try {
-      const res = await fetch('/api/meeting/history');
-      if (res.ok) {
-        const data = await res.json();
-        setHistory(data.meetings || []);
-      }
+      const r = await fetch('/api/meeting/history');
+      if (r.ok) setHistory((await r.json()).meetings || []);
     } catch {
       return;
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchHistory();
-  }, []);
+  }, [fetchHistory]);
 
-  // Timer counter for active recording
-  useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | undefined;
-    if (meetingState.active) {
-      timer = setInterval(() => {
-        setMeetingState(prev => ({
-          ...prev,
-          elapsed_seconds: prev.elapsed_seconds + 1,
-        }));
-      }, 1000);
-    }
-    return () => {
-      if (timer) clearInterval(timer);
-    };
-  }, [meetingState.active]);
-
-  const handleStart = async () => {
-    setLoading(true);
+  const start = async () => {
+    setWorking('starting');
+    setError(null);
     try {
-      const res = await fetch('/api/meeting/start', {
+      const r = await fetch('/api/meeting/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: titleInput.trim() || 'General Meeting' }),
+        body: JSON.stringify({ title: title.trim() || 'General meeting' }),
       });
-      if (res.ok) {
-        const d = await res.json();
-        setMeetingState(d.status);
-      }
-    } catch (err) {
-      console.error(err);
+      if (!r.ok) throw new Error();
+      setState((await r.json()).status);
+      openSeq.current += 1; // a note still loading must not land on the fresh recording
+      setLoadingNote(false);
+      setSelected(null);
+      setNotes('');
+    } catch {
+      setError("Recording didn't start. Check the microphone and the backend.");
     } finally {
-      setLoading(false);
+      setWorking(null);
     }
   };
 
-  const handleStop = async () => {
-    setLoading(true);
+  const stop = async () => {
+    setWorking('stopping');
+    setError(null);
     try {
-      const res = await fetch('/api/meeting/stop', { method: 'POST' });
-      if (res.ok) {
-        const d = await res.json();
-        setMeetingState(d.status);
-        setActiveNotes(d.notes || 'No notes generated.');
-        fetchHistory();
-      }
-    } catch (err) {
-      console.error(err);
+      const r = await fetch('/api/meeting/stop', { method: 'POST' });
+      if (!r.ok) throw new Error();
+      const d = await r.json();
+      setState(d.status);
+      openSeq.current += 1;
+      setLoadingNote(false);
+      setSelected(null);
+      setNotes(d.notes || 'No notes were generated for this recording.');
+      fetchHistory();
+    } catch {
+      setError('Stopping failed. The recording may still be running.');
     } finally {
-      setLoading(false);
+      setWorking(null);
     }
   };
 
-  const handleSelectHistory = async (file: MeetingFile) => {
-    setSelectedMeeting(file.filename);
+  const open = async (f: MeetingFile) => {
+    const seq = ++openSeq.current;
+    setSelected(f.filename);
+    setLoadingNote(true);
+    let text = "This note couldn't be loaded.";
     try {
-      const res = await fetch(`/api/meeting/note/${file.filename}`);
-      if (res.ok) {
-        const d = await res.json();
-        setActiveNotes(d.content);
-      }
-    } catch (err) {
-      console.error(err);
+      const r = await fetch(`/api/meeting/note/${encodeURIComponent(f.filename)}`);
+      if (r.ok) text = (await r.json()).content || text;
+      else if (r.status === 404) text = 'This note is no longer on disk.';
+    } catch {
+      // keep the fallback text
+    }
+    if (seq !== openSeq.current) return; // a newer click (or a new recording) took over
+    setNotes(text);
+    setLoadingNote(false);
+  };
+
+  const copy = async () => {
+    if (!notes) return;
+    try {
+      await navigator.clipboard.writeText(notes);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError("Couldn't copy: the browser blocked clipboard access.");
     }
   };
 
-  const handleCopy = () => {
-    if (!activeNotes) return;
-    navigator.clipboard.writeText(activeNotes);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const formatTime = (totalSeconds: number) => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  };
+  const showSkeleton = working === 'stopping' || loadingNote;
 
   return (
-    <div className="w-full h-full flex flex-col p-6 overflow-hidden bg-[#08090d] text-zinc-200 font-mono">
-      {/* Top Header */}
-      <div className="flex items-center justify-between pb-4 border-b border-[#1c2230] shrink-0">
-        <div className="flex items-center gap-3">
-          <span className="text-sm font-bold tracking-widest uppercase text-white flex items-center gap-2">
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                meetingState.active ? 'bg-rose-500 animate-ping' : 'bg-zinc-600'
-              }`}
+    <div className="flex h-full min-h-0">
+      {/* Left: recorder and archive */}
+      <div className="flex w-[380px] shrink-0 flex-col border-r border-line">
+        <div className="px-8 pb-6 pt-10">
+          <PageHeader title="Notes" />
+          <div className="-mt-4">
+            <label htmlFor="meeting-title" className="text-[13px] text-ink-2">
+              What's this meeting about?
+            </label>
+            <input
+              id="meeting-title"
+              value={title}
+              disabled={state.active}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Design review with Priya"
+              className="mt-2 h-11 w-full rounded-xl border border-line-strong bg-surface px-4 text-[14px] text-ink placeholder:text-ink-3 focus:border-[color-mix(in_oklab,var(--accent)_60%,transparent)] focus:outline-none disabled:opacity-60"
             />
-            MEETING & LECTURE NOTETAKER STUDIO
-          </span>
-          <span className="text-[10px] text-zinc-500 bg-[#121620] px-2 py-0.5 rounded border border-[#222838]">
-            {meetingState.active ? 'STATUS: CAPTURING AUDIO' : 'STATUS: IDLE'}
-          </span>
+
+            <div className="mt-5 overflow-hidden rounded-xl border border-line bg-sunken">
+              <VoiceLine state={state.active ? 'listening' : 'idle'} halted={false} color={personaColor} className="h-16" />
+            </div>
+
+            {!state.active ? (
+              <button
+                onClick={start}
+                disabled={working !== null}
+                className="press mt-5 inline-flex w-full items-center justify-center gap-2 rounded-full bg-accent py-3 text-[14px] font-medium text-accent-ink disabled:opacity-60"
+              >
+                <Record size={16} weight="fill" />
+                {working === 'starting' ? 'Starting' : 'Start recording'}
+              </button>
+            ) : (
+              <button
+                onClick={stop}
+                disabled={working !== null}
+                className="press mt-5 inline-flex w-full items-center justify-center gap-3 rounded-full bg-danger py-3 text-[14px] font-medium text-[#1d0b08] disabled:opacity-60"
+              >
+                <Stop size={16} weight="fill" />
+                {working === 'stopping' ? 'Writing the minutes' : 'Stop and write minutes'}
+                <span className="tnum font-mono text-[13px] opacity-80">{mmss(state.elapsed_seconds)}</span>
+              </button>
+            )}
+            {error && (
+              <p role="alert" className="mt-3 text-[13px] text-danger">
+                {error}
+              </p>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs">
-          {meetingState.active && (
-            <div className="flex items-center gap-2 text-rose-400 font-bold bg-rose-950/40 px-3 py-1 rounded border border-rose-800">
-              <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-              <span>REC {formatTime(meetingState.elapsed_seconds)}</span>
-            </div>
+        <div className="flex items-center justify-between border-t border-line px-8 pb-2 pt-5">
+          <h2 className="text-[15px] font-medium text-ink">Past meetings</h2>
+          <button onClick={fetchHistory} aria-label="Refresh" className="press grid h-8 w-8 place-items-center rounded-full text-ink-3 hover:bg-surface hover:text-ink">
+            <ArrowClockwise size={15} />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
+          {history.length === 0 ? (
+            <p className="px-3 py-4 text-[14px] text-ink-3">Minutes from your recordings will collect here.</p>
+          ) : (
+            history.map((f) => {
+              const on = selected === f.filename;
+              return (
+                <button
+                  key={f.filename}
+                  onClick={() => open(f)}
+                  className={`press block w-full rounded-xl px-3 py-3 text-left ${on ? 'bg-surface-2 shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-surface'}`}
+                >
+                  <p className={`truncate text-[14px] ${on ? 'text-ink' : 'text-ink-2'}`}>{f.title}</p>
+                  <p className="tnum mt-0.5 font-mono text-[12px] text-ink-3">{f.modified}</p>
+                </button>
+              );
+            })
           )}
-          <span className="text-zinc-500">VOICE ENGINE: GEMINI 2.5 FLASH</span>
         </div>
       </div>
 
-      {/* Main Studio Body: 2 Columns */}
-      <div className="flex-1 min-h-0 flex gap-6 pt-5 overflow-hidden">
-        {/* Left Column: Recording Controls & Past Meetings Archive (Width: 360px) */}
-        <div className="w-[360px] shrink-0 flex flex-col gap-4 overflow-hidden">
-          {/* Active Session Card */}
-          <div className="panel p-4 border border-[#222838] bg-[#0c0e14] flex flex-col gap-3 shrink-0">
-            <span className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">
-              SESSION CONFIGURATION
-            </span>
-
-            <div>
-              <label className="text-[10px] text-zinc-500 block mb-1">
-                MEETING / LECTURE TITLE:
-              </label>
-              <input
-                type="text"
-                value={titleInput}
-                disabled={meetingState.active}
-                onChange={e => setTitleInput(e.target.value)}
-                placeholder="e.g. Q4 Architectural Review"
-                className="w-full bg-[#121620] border border-[#293244] rounded px-3 py-2 text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-cyan-500"
-              />
-            </div>
-
-            {/* Live Audio Spectrum Mock */}
-            <div className="h-10 bg-[#121620] border border-[#1e2434] rounded flex items-center justify-center gap-1 px-3">
-              {[25, 45, 60, 30, 80, 50, 95, 70, 40, 85, 30, 60, 45, 90, 35, 50, 75, 20].map((h, i) => (
-                <div
-                  key={i}
-                  className="w-1 transition-all duration-150"
-                  style={{
-                    height: meetingState.active ? `${Math.max(15, (h * ((i % 3) + 1)) % 100)}%` : '15%',
-                    backgroundColor: meetingState.active ? personaColor : '#222838',
-                  }}
-                />
-              ))}
-            </div>
-
-            {/* Trigger Button */}
-            {!meetingState.active ? (
-              <button
-                onClick={handleStart}
-                disabled={loading}
-                className="w-full py-2.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs tracking-wider transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-                style={{ backgroundColor: personaColor }}
-              >
-                <span>🎙️ START RECORDING</span>
-              </button>
+      {/* Right: the minutes */}
+      <div className="relative min-w-0 flex-1 overflow-y-auto">
+        {notes && !showSkeleton && (
+          <button
+            onClick={copy}
+            className="press absolute right-8 top-8 z-10 inline-flex items-center gap-2 rounded-full border border-line-strong bg-bg px-3.5 py-1.5 text-[13px] text-ink-2 hover:text-ink"
+          >
+            {copied ? <Check size={14} /> : <Copy size={14} />}
+            {copied ? 'Copied' : 'Copy markdown'}
+          </button>
+        )}
+        <div className="px-14 py-12">
+          <AnimatePresence mode="wait">
+            {showSkeleton ? (
+              <motion.div key="sk" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                <ProseSkeleton lines={9} />
+              </motion.div>
+            ) : notes ? (
+              <motion.div key={selected ?? 'latest'} initial={reduce ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+                <Markdown>{notes}</Markdown>
+              </motion.div>
             ) : (
-              <button
-                onClick={handleStop}
-                disabled={loading}
-                className="w-full py-2.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs tracking-wider transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-              >
-                {loading ? (
-                  <span>SYNTHESIZING MINUTES VIA GEMINI...</span>
-                ) : (
-                  <span>🛑 STOP & GENERATE MINUTES</span>
-                )}
-              </button>
-            )}
-          </div>
-
-          {/* Past Meetings List */}
-          <div className="panel p-4 border border-[#222838] bg-[#0c0e14] flex-1 flex flex-col min-h-0">
-            <div className="flex items-center justify-between pb-2 border-b border-[#1c2230] mb-2">
-              <span className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">
-                ARCHIVED NOTES ({history.length})
-              </span>
-              <button
-                onClick={fetchHistory}
-                className="text-[9px] text-cyan-400 hover:underline"
-              >
-                REFRESH
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-1">
-              {history.length === 0 ? (
-                <div className="text-center py-8 text-zinc-600 text-xs">
-                  No past meeting notes recorded.
+              <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="grid min-h-[60vh] place-items-center text-center">
+                <div className="max-w-sm">
+                  <Notepad size={30} className="mx-auto text-ink-3" />
+                  <p className="mt-4 text-[17px] text-ink">{state.active ? 'Listening to the meeting' : 'No minutes open'}</p>
+                  <p className="mt-2 text-[14px] leading-relaxed text-ink-2">
+                    {state.active
+                      ? 'Summary, decisions and action items are written up when you stop.'
+                      : 'Record a meeting or lecture, or open one from the list.'}
+                  </p>
                 </div>
-              ) : (
-                history.map(item => {
-                  const isSelected = selectedMeeting === item.filename;
-                  return (
-                    <div
-                      key={item.filename}
-                      onClick={() => handleSelectHistory(item)}
-                      className={`p-2.5 rounded border text-left cursor-pointer transition-colors ${
-                        isSelected
-                          ? 'border-cyan-500 bg-[#161f30]'
-                          : 'border-[#1e2434] bg-[#121620] hover:bg-[#181d2a]'
-                      }`}
-                    >
-                      <div className="text-xs font-semibold text-zinc-200 truncate">
-                        {item.title}
-                      </div>
-                      <div className="flex items-center justify-between text-[10px] text-zinc-500 mt-1">
-                        <span>{item.modified}</span>
-                        <span>{item.size_kb} KB</span>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Right Column: Live & Rendered Markdown Minutes Display */}
-        <div className="flex-1 flex flex-col panel border border-[#222838] bg-[#0c0e14] overflow-hidden">
-          {/* Header Action Bar */}
-          <div className="p-3 border-b border-[#1c2230] flex items-center justify-between bg-[#0e1118]">
-            <span className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider flex items-center gap-2">
-              <span>📋</span> EXECUTIVE SUMMARY & ACTION ITEMS
-            </span>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handleCopy}
-                disabled={!activeNotes}
-                className="px-3 py-1 rounded bg-[#181d2a] hover:bg-[#202738] border border-[#293244] text-[10px] text-zinc-300 transition-colors disabled:opacity-40"
-              >
-                {copied ? '✓ COPIED' : 'COPY MARKDOWN'}
-              </button>
-            </div>
-          </div>
-
-          {/* Content Pane */}
-          <div className="flex-1 p-6 overflow-y-auto text-xs text-zinc-200 leading-relaxed font-sans">
-            {loading ? (
-              <div className="h-full flex flex-col items-center justify-center gap-3 text-zinc-500 font-mono">
-                <span className="w-6 h-6 rounded-full border-2 border-cyan-500 border-t-transparent animate-spin" />
-                <span>MULTIMODAL AUDIO ANALYSIS IN PROGRESS...</span>
-              </div>
-            ) : activeNotes ? (
-              <div className="prose prose-invert max-w-none space-y-4">
-                <div className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-zinc-300">
-                  {activeNotes}
-                </div>
-              </div>
-            ) : (
-              <div className="h-full flex flex-col items-center justify-center gap-2 text-zinc-600 font-mono text-xs text-center">
-                <span>NO ACTIVE MEETING SELECTED</span>
-                <span className="text-[11px] text-zinc-700">
-                  Start a new session on the left or select an archived note to view structured minutes.
-                </span>
-              </div>
+              </motion.div>
             )}
-          </div>
+          </AnimatePresence>
         </div>
       </div>
     </div>

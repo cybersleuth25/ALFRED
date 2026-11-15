@@ -23,7 +23,30 @@ import json
 import struct
 import sys
 import directed_speech_engine
+import latency_trace
 from datetime import datetime
+
+voice_engine.add_playback_listener(latency_trace.on_playback)
+
+# How long Alfred stays in conversation (no wake word needed) after the last exchange
+CONVERSATION_WINDOW = float(__import__("os").getenv("ALFRED_CONVERSATION_WINDOW", "20"))
+
+
+# What he says on being called (after the first briefing of the day): "short" is a one-word
+# acknowledgement so you can speak almost at once; "full" is the old chatty greeting.
+WAKE_GREETING = __import__("os").getenv("ALFRED_WAKE_GREETING", "short").strip().lower()
+
+
+def _conversation_over(deadline: float) -> bool:
+    """
+    The window runs from whichever is later: the last command, or the moment Alfred
+    stopped talking. Counting from the command alone meant a long answer used up the
+    whole window, so the next cough or misheard word sent him straight to standby.
+    """
+    if voice_engine.is_speaking():
+        return False
+    return time.time() > max(deadline, voice_engine.get_last_spoken_time() + CONVERSATION_WINDOW)
+
 
 def _get_dynamic_greeting(user_name):
     hour = datetime.now().hour
@@ -97,6 +120,8 @@ def main_loop():
     cron_engine.start_cron_daemon()
     security_engine.start_security_daemon()
     context_engine.start_context_daemon()
+    import proactive_engine
+    proactive_engine.start_proactive_daemon()  # meeting heads-ups, important new mail
     tripwire_engine.start_tripwire_daemon()
     routine_engine.init_default_routines()
     gesture_engine.init_default_gestures()
@@ -111,6 +136,12 @@ def main_loop():
     # Pre-warm the LLM in background (eliminates cold-start on first command)
     if hasattr(llm_engine, 'prewarm_model'):
         threading.Thread(target=llm_engine.prewarm_model, daemon=True).start()
+    # Common filler lines ("One moment, sir.") play instantly instead of waiting on Kokoro
+    # ...and the first-wake briefing (text and audio) is built now rather than after "Alfred"
+    def _warm_speech():
+        voice_engine.warm_phrase_cache(persona_name=persona_engine.get_active_persona().name)
+        briefing_engine.prefetch_startup_briefing(USER_NAME)
+    threading.Thread(target=_warm_speech, daemon=True, name="SpeechWarmup").start()
 
     # System online indicator (silent boot — speech only triggers when woken up)
     shared.push_state("idle")
@@ -151,14 +182,14 @@ def main_loop():
                 persona = persona_engine.get_active_persona()
                 is_active_mode = True
                 shared.alfred_awake = True
-                attentive_deadline = time.time() + 15.0  # Initial 15s window to issue command
+                attentive_deadline = time.time() + CONVERSATION_WINDOW  # window to issue the first command
                 shared.push_state("speaking")
                 
                 # First wake: deliver full real intelligence briefing
                 # Subsequent wakes: short greeting
                 if not _has_given_briefing:
                     try:
-                        briefing = briefing_engine.generate_startup_briefing(USER_NAME)
+                        briefing = briefing_engine.startup_briefing(USER_NAME)
                         shared.push_log(briefing, persona.display_name)
                         shared.push_caption(briefing)
                         voice_engine.speak(briefing)
@@ -171,11 +202,15 @@ def main_loop():
                         voice_engine.speak(greeting)
                         _has_given_briefing = True
                 else:
-                    greeting = _get_dynamic_greeting(USER_NAME)
                     # Inject context summary if user was away
                     ctx_summary = context_engine.get_context_summary()
-                    if ctx_summary:
-                        greeting += f" {ctx_summary}"
+                    if ctx_summary or WAKE_GREETING == "full":
+                        greeting = _get_dynamic_greeting(USER_NAME)
+                        if ctx_summary:
+                            greeting += f" {ctx_summary}"
+                    else:
+                        # "Sir?" - pre-rendered, so he is listening about a second after his name
+                        greeting = voice_engine.wake_ack(persona.name)
                     shared.push_log(greeting, persona.display_name)
                     voice_engine.speak(greeting)
             
@@ -186,22 +221,23 @@ def main_loop():
             import barge_in_engine
             user_input = ""
             if barge_in_engine.was_interrupted():
+                # Waits until you've finished the sentence you interrupted with, then gives all of it
                 interrupted_phrase = barge_in_engine.get_last_interruption_phrase()
-                pure_stop_words = {'stop', 'wait', 'ruko', 'chup', 'quiet', 'shh', 'hold on', 'enough', '[voice energy cutoff]'}
-                if interrupted_phrase and interrupted_phrase.strip().lower() not in pure_stop_words and len(interrupted_phrase.split()) >= 2:
-                    if not voice_engine.is_self_echo(interrupted_phrase):
-                        user_input = interrupted_phrase
-                        attentive_deadline = time.time() + 15.0
-                        print(f"[Barge-In] Executing user's interrupt command directly: '{user_input}'")
-                    else:
-                        print(f"[Barge-In] Dropped self-echo interrupt: '{interrupted_phrase}'")
+                command = barge_in_engine.command_from_interruption(interrupted_phrase)
+                if command and not voice_engine.is_self_echo(command):
+                    user_input = command
+                    attentive_deadline = time.time() + CONVERSATION_WINDOW
+                    print(f"[Barge-In] Taking what you said as the next command: '{user_input}'")
+                elif command:
+                    print(f"[Barge-In] Dropped self-echo interrupt: '{interrupted_phrase}'")
 
             if not user_input:
                 user_input = stt_engine.listen_for_command()
-            
+                latency_trace.mark("stt_done")
+
             if not user_input.strip():
                 # If conversational window has expired with no command, silently enter standby
-                if time.time() > attentive_deadline:
+                if _conversation_over(attentive_deadline):
                     is_active_mode = False
                     shared.alfred_awake = False
                     shared.push_state("idle")
@@ -218,14 +254,14 @@ def main_loop():
             if not is_directed:
                 print(f"[Directed Speech] Ignored side-talk ({reason}, conf={conf:.2f}): '{user_input}'")
                 # Do NOT push to chat or UI log. Stay completely silent!
-                if time.time() > attentive_deadline:
+                if _conversation_over(attentive_deadline):
                     is_active_mode = False
                     shared.alfred_awake = False
                     shared.push_state("idle")
                 continue
 
             # Speech is confirmed directed to assistant: Refresh conversational window
-            attentive_deadline = time.time() + 15.0
+            attentive_deadline = time.time() + CONVERSATION_WINDOW
 
             shared.push_log(user_input, "User")
             shared.push_caption(user_input)
@@ -248,7 +284,7 @@ def main_loop():
                     shared.push_log(reply, p.display_name)
                     voice_engine.speak(reply)
                     shared.push_caption("")
-                    attentive_deadline = time.time() + directed_speech_engine.ATTENTIVE_WINDOW_SECONDS
+                    attentive_deadline = time.time() + CONVERSATION_WINDOW
                     continue
                 else:
                     user_input = remaining_cmd
@@ -523,7 +559,7 @@ def main_loop():
             alfred_text_container = [""]
             def _run_llm():
                 try:
-                    alfred_text_container[0] = llm_engine.generate_response(user_input, tts_callback=_tts_callback)
+                    alfred_text_container[0] = llm_engine.generate_response(user_input, tts_callback=_tts_callback, source="voice")
                 except Exception as e:
                     print(e)
                 sentence_queue.put(None) # EOF marker
@@ -533,14 +569,17 @@ def main_loop():
             
             # Wait for first chunk
             first_chunk = sentence_queue.get()
-            
+            latency_trace.mark("llm_first")
+
             if first_chunk is None:
                 # LLM errored out without producing any output
+                shared.push_caption("")
                 shared.push_state("listening")
                 llm_thread.join()
                 continue
             
             if first_chunk == "[IGNORE]":
+                shared.push_caption("")  # what was heard wasn't for him: don't leave it on screen
                 shared.push_state("listening")
                 llm_thread.join()
                 continue
@@ -560,44 +599,20 @@ def main_loop():
                 voice_engine.speak_streamed(sentence_queue, first_chunk)
                 _is_done_speaking[0] = True
                 
-            def _monitor_wake_word_for_interrupt():
-                """Lightweight interrupt watcher.
-                
-                The barge_in_engine (started inside voice_engine.speak_streamed)
-                already handles keyword-based interrupts with self-echo guards.
-                Opening a second mic stream here would compete for the audio device,
-                so this monitor simply waits for speech to end or for the barge-in
-                engine to flag an interruption.
-                """
-                # Wait for playback to actually begin
-                for _ in range(50):
-                    if voice_engine.is_speaking():
-                        break
-                    time.sleep(0.1)
-                
-                # Poll until speech ends or barge-in interrupts it
-                import barge_in_engine
-                while not _is_done_speaking[0]:
-                    if barge_in_engine.was_interrupted():
-                        _was_interrupted[0] = True
-                        # Capture the interrupted phrase for potential reuse
-                        phrase = barge_in_engine.get_last_interruption_phrase()
-                        if phrase:
-                            # Strip pure stop keywords to extract any trailing command
-                            remaining = phrase
-                            for word in ['stop', 'wait', 'ruko', 'chup', 'alfred', 'jarvis', 'friday']:
-                                remaining = remaining.replace(word, '').strip()
-                            if len(remaining.split()) >= 2 and not voice_engine.is_self_echo(remaining):
-                                _interrupted_text[0] = remaining
-                        break
-                    time.sleep(0.1)
-            
             speak_thread = threading.Thread(target=_speak_streamed, daemon=True)
-            monitor_thread = threading.Thread(target=_monitor_wake_word_for_interrupt, daemon=True)
             
             speak_thread.start()
-            monitor_thread.start()
             speak_thread.join()
+
+            # You talked over him: he has stopped. Wait for you to finish, and take the whole
+            # sentence (not the first few words the keyword spotter caught) as the next command.
+            import barge_in_engine
+            if barge_in_engine.was_interrupted():
+                _was_interrupted[0] = True
+                shared.push_caption("")
+                shared.push_state("listening")
+                _interrupted_text[0] = barge_in_engine.command_from_interruption(
+                    barge_in_engine.get_last_interruption_phrase())
             llm_thread.join()
             
             # Finalize log with active persona name
@@ -634,7 +649,7 @@ def main_loop():
                     alfred_text_2 = [""]
                     def _run_llm_2():
                         try:
-                            alfred_text_2[0] = llm_engine.generate_response(captured, tts_callback=_tts_callback_2)
+                            alfred_text_2[0] = llm_engine.generate_response(captured, tts_callback=_tts_callback_2, source="voice")
                         except Exception as e:
                             print(e)
                         sentence_queue_2.put(None)
@@ -652,10 +667,10 @@ def main_loop():
                     p_active = persona_engine.get_active_persona()
                     shared.push_log(alfred_text_2[0], p_active.display_name)
                     shared.push_caption("")
-                    attentive_deadline = time.time() + directed_speech_engine.ATTENTIVE_WINDOW_SECONDS
+                    attentive_deadline = time.time() + CONVERSATION_WINDOW
                 else:
                     print("[System] Assistant was interrupted. Listening for new command...")
-                    attentive_deadline = time.time() + directed_speech_engine.ATTENTIVE_WINDOW_SECONDS
+                    attentive_deadline = time.time() + CONVERSATION_WINDOW
                     # Fall through — the loop will continue and listen for their command
 
         except KeyboardInterrupt:

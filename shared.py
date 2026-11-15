@@ -68,7 +68,10 @@ event_queue = EventBroadcaster()
 focus_mode_active = False
 current_state = "idle"
 face_present = False
+face_last_seen = 0.0                # when the camera last saw anyone at the desk (even a face too unclear to identify)
 user_facing_camera = True
+camera_checked_at = 0.0             # when the camera loop last looked for faces (0 = camera not running)
+owner_seen_at = 0.0                 # when the camera last recognised the owner
 last_assistant_speech_time = 0.0
 last_speech_directed = True
 force_wake = False
@@ -99,12 +102,47 @@ REMOTE_LLM_MODEL = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
 LOCAL_MODEL = os.getenv("LLM_FAST_MODEL", "llama-3.1-8b-instant")
 USE_REMOTE_BRAIN = True # Force true since we are using Groq
 
+# Reasoning models (gpt-oss) think before they answer, and the thinking counts
+# against max_tokens: at the default effort a 120-token call came back with no
+# content at all. Low effort answers in ~0.5s and keeps replies reliable.
+REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
+_REASONING_MIN_TOKENS = 96
+
+
+def _is_reasoning_model(model: str) -> bool:
+    return "gpt-oss" in (model or "")
+
+
+class _BrainCompletions:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create(self, **kwargs):
+        if _is_reasoning_model(kwargs.get("model", "")):
+            kwargs.setdefault("reasoning_effort", REASONING_EFFORT)
+            if kwargs.get("max_tokens") is not None:
+                kwargs["max_tokens"] = max(kwargs["max_tokens"], _REASONING_MIN_TOKENS)
+        return self._inner.chat.completions.create(**kwargs)
+
+
+class _BrainClient:
+    """Groq client wrapper that applies the reasoning-model settings to every chat call."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.chat = type("Chat", (), {})()
+        self.chat.completions = _BrainCompletions(inner)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 # Clients
 local_client = None
 remote_client = None
 try:
     if os.getenv("GROQ_API_KEY") and groq is not None:
-        remote_client = groq.Groq(api_key=os.getenv("GROQ_API_KEY"))
+        remote_client = _BrainClient(groq.Groq(api_key=os.getenv("GROQ_API_KEY")))
         local_client = remote_client
 except Exception as e:
     print(f"[System] Failed to initialize Groq client: {e}")
@@ -141,6 +179,11 @@ def push_log(message: str, author: str = "System"):
 def push_caption(message: str):
     """Pushes a string to the UI to be rendered as 3D particle text."""
     event_queue.put({"type": "caption", "value": message})
+
+def push_reminder(text: str):
+    """A reminder has come due: the notch peeks with its text (and the desktop butler steps out)."""
+    if text and str(text).strip():
+        event_queue.put({"type": "reminder", "value": str(text).strip()})
 
 def push_pause_state(paused: bool):
     """Pushes speech pause/resume state to the frontend."""
@@ -291,8 +334,12 @@ def push_notification(message: str, author: str = None):
     try:
         import telegram_notifier
         if telegram_notifier.is_available():
-            prefix = f"[{author}] " if author else ""
-            telegram_notifier.send_alert(f"{prefix}{message}")
+            title, _, body = message.strip().partition("\n")
+            if len(title) > 80:  # long one-liner: cut at a word boundary, the rest becomes the body
+                cut = title.rfind(" ", 0, 80)
+                cut = cut if cut > 20 else 80
+                title, body = title[:cut], (title[cut:] + ("\n" + body if body else "")).strip()
+            telegram_notifier.notify(title, body.strip(), category=author or "Alfred")
     except ImportError:
         pass
     except Exception:

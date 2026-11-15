@@ -38,8 +38,8 @@ const MOODS: Record<BotMood, MoodSpec> = {
 
 const INK = "rgb(26,20,18)";
 const LINE = "#2b2320"; // ink outline colour
-const EYE_W = 0.25;
-const EYE_H = 0.27;
+const EYE_W = 0.2;
+const EYE_H = 0.24;
 const EYE_SP = 0.37;
 const EYE_P = 0.1;
 
@@ -283,11 +283,11 @@ export class ButlerBot {
     body.closePath();
 
     // Flat cel shading: shadow tone, then the lit area offset towards the light (upper left)
-    ctx.fillStyle = "#d9cbb8";
+    ctx.fillStyle = "#c6c3bf";
     ctx.fill(body);
     ctx.save();
     ctx.clip(body);
-    ctx.fillStyle = "#f3ebdf";
+    ctx.fillStyle = "#f0eeeb";
     ctx.beginPath();
     ctx.ellipse(-rx * 0.1, -ry * 0.12, rx * 1.0, ry * 0.98, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -344,7 +344,7 @@ export class ButlerBot {
     // Mood tint: a flat wash, no gloss
     if (this.tint > 0.01) {
       const [r, g, b] = this.tintRgb;
-      ctx.fillStyle = `rgba(${r},${g},${b},${0.22 * this.tint})`;
+      ctx.fillStyle = `rgba(${r},${g},${b},${0.15 * this.tint})`;
       ctx.fill(body);
     }
     // Paper grain so it reads as an illustration, not a render
@@ -352,8 +352,8 @@ export class ButlerBot {
     ctx.globalAlpha = 0.07;
     ctx.fillRect(-rx * 1.5, -ry * 1.5, rx * 3, ry * 3);
     ctx.globalAlpha = 1;
-    // A single hand-drawn shine stroke
-    ctx.strokeStyle = "rgba(255,255,255,0.75)";
+    // A faint highlight stroke (kept subtle: this is a sober illustration, not a toy)
+    ctx.strokeStyle = "rgba(255,255,255,0.18)";
     ctx.lineWidth = R * 0.045;
     ctx.lineCap = "round";
     ctx.beginPath();
@@ -361,11 +361,11 @@ export class ButlerBot {
     ctx.stroke();
 
     // ── Cheeks ──
-    const blush = Math.max(inp.mood === "love" || inp.mood === "finished" ? 0.9 : 0.35, this.tint * 0.5);
+    const blush = inp.mood === "love" || inp.mood === "finished" ? 0.35 : 0.06;
     for (const side of [-1, 1]) {
       const cy = Math.cos(yaw + side * 0.75);
       if (cy <= 0.05) continue;
-      ctx.fillStyle = `rgba(255,120,150,${0.5 * blush * cy})`;
+      ctx.fillStyle = `rgba(190,110,100,${0.4 * blush * cy})`;
       ctx.beginPath();
       ctx.ellipse(Math.sin(yaw + side * 0.75) * rx * 0.85, -Math.sin(this.pitch + EYE_P) * ry + R * 0.2, R * 0.17 * cy, R * 0.1, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -398,13 +398,21 @@ export class ButlerBot {
         case "wide": {
           const h = Math.max(eh * (eyeShape === "wide" ? 1.18 : 1) * this.open, ew * 0.3);
           const w = ew * (eyeShape === "wide" ? 1.08 : 1);
+          // Heavy lid: a calm resting eye is cut flat across the top (alert "wide" eyes stay open)
+          ctx.save();
+          if (eyeShape === "pill") {
+            ctx.beginPath();
+            ctx.rect(-w, -h / 2 + h * 0.26, w * 2, h);
+            ctx.clip();
+          }
           roundRect(ctx, -w / 2, -h / 2, w, h, Math.min(w, h) / 2);
           ctx.fill();
-          // tiny catch-light makes him look alive
+          ctx.restore();
+          // a very small catch-light: present, but not sparkly
           if (this.open > 0.6) {
-            ctx.fillStyle = "rgba(255,255,255,0.85)";
+            ctx.fillStyle = "rgba(255,255,255,0.4)";
             ctx.beginPath();
-            ctx.arc(w * 0.16, -h * 0.2, w * 0.11, 0, Math.PI * 2);
+            ctx.arc(w * 0.16, -h * 0.12, w * 0.07, 0, Math.PI * 2);
             ctx.fill();
           }
           break;
@@ -443,40 +451,65 @@ export class ButlerBot {
       ctx.restore();
     });
 
-    // ── Monocle on his right eye (viewer's left) + chain ──
-    const m = eyePts[0];
-    if (m.visible) {
+    // ── Brows: heavy, grey and composed. Mood is carried here more than in the eyes ──
+    eyePts.forEach((e, i) => {
+      if (!e.visible) return;
+      let lift = -eh * 1.22;
+      let ang = 0.05; // drop of the inner end; positive = stern
+      switch (inp.mood) {
+        case "annoyed": lift = -eh * 1.05; ang = 0.34; break;
+        case "approval": if (i === 0) { lift = -eh * 1.65; ang = -0.14; } else { ang = 0.12; } break; // the raised eyebrow
+        case "listening": lift = -eh * 1.4; ang = -0.04; break;
+        case "thinking": if (i === 1) { lift = -eh * 1.6; ang = -0.12; } else { ang = 0.1; } break;
+        case "sleeping": case "finished": case "love": lift = -eh * 1.25; ang = -0.06; break;
+      }
+      const bw = ew * 1.75;
       ctx.save();
-      ctx.translate(m.x + this.physDx * R * 0.04, m.y);
-      ctx.scale(m.fx, m.fy);
-      const mr = Math.max(ew, eh) * 0.82;
-      ctx.fillStyle = "rgba(200,225,255,0.14)";
-      ctx.beginPath();
-      ctx.arc(0, 0, mr, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = LINE;
-      ctx.lineWidth = R * 0.07;
-      ctx.stroke();
-      ctx.strokeStyle = "#d8ad4c";
-      ctx.lineWidth = R * 0.035;
-      ctx.stroke();
-      ctx.restore();
-      // little chain of links draping to the lapel
-      ctx.save();
-      ctx.strokeStyle = "#c79a3c";
-      ctx.lineWidth = R * 0.022;
+      ctx.translate(e.x + this.physDx * R * 0.04, e.y + lift);
+      ctx.scale(e.fx, 1);
+      ctx.rotate(i === 0 ? ang : -ang); // inner end is +x on the left eye, -x on the right
       ctx.lineCap = "round";
-      ctx.setLineDash([R * 0.035, R * 0.028]);
       ctx.beginPath();
-      const cx0 = m.x - Math.max(ew, eh) * 0.6 * m.fx;
-      const cy0 = m.y + Math.max(ew, eh) * 0.55;
-      ctx.moveTo(cx0, cy0);
-      ctx.quadraticCurveTo(cx0 - R * 0.14, cy0 + R * 0.5, fx - halfV * 0.9, coatTop + ry * 0.08);
+      ctx.moveTo(-bw / 2, 0);
+      ctx.quadraticCurveTo(0, -R * 0.035, bw / 2, 0);
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = R * 0.05;
       ctx.stroke();
       ctx.restore();
+    });
+
+    // ── Round wire spectacles ──
+    {
+      const gr = eh * 0.86;
+      ctx.strokeStyle = LINE;
+      ctx.lineWidth = R * 0.036;
+      ctx.lineCap = "round";
+      eyePts.forEach((e) => {
+        if (!e.visible) return;
+        ctx.save();
+        ctx.translate(e.x + this.physDx * R * 0.04, e.y);
+        ctx.scale(e.fx, 1);
+        ctx.fillStyle = "rgba(255,255,255,0.16)";
+        ctx.beginPath();
+        ctx.arc(0, 0, gr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      });
+      const [gl, gr2] = eyePts;
+      if (gl.visible && gr2.visible) {
+        const x0 = gl.x + gr * gl.fx + this.physDx * R * 0.04;
+        const x1 = gr2.x - gr * gr2.fx + this.physDx * R * 0.04;
+        if (x1 > x0) {
+          ctx.beginPath();
+          ctx.moveTo(x0, gl.y);
+          ctx.quadraticCurveTo((x0 + x1) / 2, gl.y - R * 0.035, x1, gr2.y);
+          ctx.stroke();
+        }
+      }
     }
 
-    // ── Curled moustache + mouth ──
+    // ── Mouth: a level, unimpressed line. Opens when he speaks; a dry half-smile when pleased ──
     const fFace = Math.cos(yaw) * Math.cos(this.pitch);
     if (fFace > 0.05) {
       const mx = Math.sin(yaw) * Math.cos(this.pitch) * rx;
@@ -485,42 +518,36 @@ export class ButlerBot {
       ctx.save();
       ctx.translate(mx, my);
       ctx.scale(k, 1);
-      // mouth (under the moustache) opens while talking
       if (this.mouth > 0.03) {
-        ctx.fillStyle = "#5a2a2a";
+        ctx.fillStyle = "#4a2424";
         ctx.beginPath();
-        ctx.ellipse(0, R * 0.1, R * 0.11, R * 0.13 * Math.min(1, this.mouth), 0, 0, Math.PI * 2);
+        ctx.ellipse(0, R * 0.11, R * 0.09, R * 0.1 * Math.min(1, this.mouth), 0, 0, Math.PI * 2);
         ctx.fill();
-      } else if (inp.mood === "finished" || inp.mood === "love") {
+        ctx.strokeStyle = LINE;
+        ctx.lineWidth = R * 0.025;
+        ctx.stroke();
+      } else {
+        const pleased = inp.mood === "finished" || inp.mood === "love";
+        const sour = inp.mood === "annoyed";
+        const sag = pleased ? R * 0.055 : sour ? -R * 0.045 : R * 0.008;
+        const skew = pleased ? -R * 0.02 : 0; // lopsided: the half-smile
         ctx.strokeStyle = INK;
-        ctx.lineWidth = R * 0.035;
+        ctx.lineWidth = R * 0.036;
         ctx.lineCap = "round";
         ctx.beginPath();
-        ctx.arc(0, R * 0.04, R * 0.1, 0.15 * Math.PI, 0.85 * Math.PI);
+        ctx.moveTo(-R * 0.1, R * 0.1 + (pleased ? R * 0.01 : 0));
+        ctx.quadraticCurveTo(0, R * 0.1 + sag, R * 0.1, R * 0.1 + skew);
         ctx.stroke();
       }
-      ctx.fillStyle = "#9a928b";
-      ctx.strokeStyle = LINE;
-      ctx.lineWidth = R * 0.03;
-      ctx.lineJoin = "round";
-      for (const s of [-1, 1]) {
+      // small, neatly trimmed moustache
+      ctx.fillStyle = INK;
+      for (const sd of [-1, 1]) {
         ctx.beginPath();
-        ctx.moveTo(0, -R * 0.01);
-        ctx.bezierCurveTo(s * R * 0.12, -R * 0.08, s * R * 0.26, -R * 0.02, s * R * 0.3, -R * 0.12);
-        ctx.bezierCurveTo(s * R * 0.33, -R * 0.02, s * R * 0.2, R * 0.08, 0, R * 0.04);
+        ctx.moveTo(0, -R * 0.03);
+        ctx.quadraticCurveTo(sd * R * 0.11, -R * 0.06, sd * R * 0.2, R * 0.045);
+        ctx.quadraticCurveTo(sd * R * 0.09, R * 0.02, 0, R * 0.035);
         ctx.closePath();
         ctx.fill();
-        ctx.stroke();
-        ctx.save();
-        ctx.strokeStyle = "rgba(60,50,46,0.45)";
-        ctx.lineWidth = R * 0.012;
-        for (const k of [0.08, 0.15]) {
-          ctx.beginPath();
-          ctx.moveTo(s * R * k, 0);
-          ctx.lineTo(s * R * (k + 0.05), -R * 0.035);
-          ctx.stroke();
-        }
-        ctx.restore();
       }
       ctx.restore();
     }
@@ -540,7 +567,7 @@ export class ButlerBot {
       const k = Math.max(0.35, Math.abs(Math.cos(yaw)));
       ctx.save();
       ctx.translate(Math.sin(a) * rx * 1.0, -ry * 0.36);
-      ctx.scale(-side * k, 1);
+      ctx.scale(-side * k * 0.8, 0.85);
       // three soft wisps: ink pass first (thick), then fill, so only the union is outlined
       const wisps: [number, number, number][] = [
         [-R * 0.02, -R * 0.16, R * 0.085],
@@ -553,13 +580,13 @@ export class ButlerBot {
         ctx.arc(x, y, r + R * 0.03, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.fillStyle = "#cfccc8";
+      ctx.fillStyle = "#1d1b1a";
       for (const [x, y, r] of wisps) {
         ctx.beginPath();
         ctx.arc(x, y, r, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.strokeStyle = "rgba(90,84,80,0.55)";
+      ctx.strokeStyle = "rgba(255,255,255,0.18)";
       ctx.lineWidth = R * 0.014;
       ctx.lineCap = "round";
       ctx.beginPath();
@@ -572,10 +599,11 @@ export class ButlerBot {
 
     // ── Bow tie (persona colour), sits on the collar, outside the clip so it pops ──
     if (vis > 0.05) {
-      const bw = R * 0.26 * Math.max(0.3, Math.abs(front));
+      const bw = R * 0.22 * Math.max(0.3, Math.abs(front));
       const by = coatTop + ry * 0.02;
-      const [r, g, b] = hexToRgb(inp.accent);
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      // black bow tie, as on the emblem; only the knot carries the persona colour
+      const [r, g, b] = hexToRgb(inp.accent).map((c) => Math.round(c * 0.75 + 60)) as [number, number, number];
+      ctx.fillStyle = "#141416";
       ctx.beginPath();
       ctx.moveTo(fx, by);
       ctx.lineTo(fx - bw, by - R * 0.12);
@@ -590,7 +618,7 @@ export class ButlerBot {
       ctx.lineWidth = R * 0.03;
       ctx.lineJoin = "round";
       ctx.stroke();
-      ctx.fillStyle = `rgb(${Math.max(0, r - 60)},${Math.max(0, g - 60)},${Math.max(0, b - 60)})`;
+      ctx.fillStyle = `rgb(${Math.max(0, r - 60)},${Math.max(0, g - 60)},${Math.max(0, b - 60)})`; // knot
       roundRect(ctx, fx - R * 0.055, by - R * 0.06, R * 0.11, R * 0.12, R * 0.03);
       ctx.fill();
       ctx.stroke();

@@ -21,6 +21,7 @@ import pyaudio
 import voice_engine
 import shared
 import aec_engine
+import latency_trace
 
 # Ensure UTF-8 console output on Windows to support Devanagari Hindi characters without crashing
 if sys.platform == "win32":
@@ -72,8 +73,15 @@ except Exception as e:
 import speech_recognition as sr
 
 recognizer = sr.Recognizer()
-recognizer.pause_threshold = 0.85          # Natural conversational pause (was 0.65s, prevents premature cutoffs)
-recognizer.non_speaking_duration = 0.45    # Clean silence cutoff
+# How long you must be silent before Alfred decides you've finished. This is pure waiting on
+# every single command, so it is the cheapest latency to win back: 0.85 felt sluggish, 0.65 cut
+# people off mid-thought. Raise STT_PAUSE_SECONDS if he starts answering before you're done.
+try:
+    _PAUSE_SECONDS = min(2.0, max(0.4, float(os.getenv("STT_PAUSE_SECONDS", "0.7"))))
+except ValueError:
+    _PAUSE_SECONDS = 0.7
+recognizer.pause_threshold = _PAUSE_SECONDS
+recognizer.non_speaking_duration = min(0.45, _PAUSE_SECONDS)    # must not exceed pause_threshold
 recognizer.dynamic_energy_threshold = True
 recognizer.energy_threshold = 150         # Responsive mic calibration
 recognizer.operation_timeout = None       # Don't time out mid-recognition
@@ -391,6 +399,7 @@ def listen_for_command() -> str:
         except sr.WaitTimeoutError:
             print("[Alfred heard nothing...]")
             return ""
+        latency_trace.start_turn(recognizer.pause_threshold)
 
         # ── Stage 1: Ultra-Fast Groq Whisper Turbo (<250ms) ──
         groq_text = _transcribe_with_groq(audio)

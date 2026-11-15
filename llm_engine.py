@@ -116,6 +116,7 @@ def chat(messages, options=None, format=None, smart=False):
         
         # Return an ollama-compatible dictionary so we don't break external callers
         return {
+            'model': model_name,
             'message': {
                 'content': res.choices[0].message.content
             }
@@ -299,13 +300,13 @@ _TOOL_KEYWORDS = {
     'hot': 'check_weather', 'cold': 'check_weather', 'weather forecast': 'check_weather', 'mausam': 'check_weather',
     'journal': 'read_journal', 'diary': 'read_journal',
     'earthquake': 'get_earthquakes', 'earthquakes': 'get_earthquakes', 'quake': 'get_earthquakes', 'seismic': 'get_earthquakes',
-    'briefing': 'daily_briefing', 'brief me': 'daily_briefing', 'intelligence': 'daily_briefing',
+    'briefing': 'daily_briefing', 'brief me': 'daily_briefing', 'intelligence briefing': 'daily_briefing',
     'news': 'get_news', 'headlines': 'get_news', 'brief': 'daily_briefing',
-    'with the world': 'get_news', 'in the world': 'get_news', 'around the world': 'get_news',
+    'around the world': 'get_news',
     'world news': 'get_news', 'world updates': 'get_news', 'current events': 'get_news',
     'global news': 'get_news', 'whats happening': 'get_news', "what's happening": 'get_news',
     'whats going on': 'get_news', "what's going on": 'get_news',
-    'battery': 'get_battery_status', 'charge': 'get_battery_status',
+    'battery': 'get_battery_status', 'charging': 'get_battery_status', 'charger': 'get_battery_status',
     'tabs': 'list_browser_tabs', 'tab': 'list_browser_tabs',
     'crop': 'generate_district_health_score', 'dam': 'generate_district_health_score', 'civic': 'generate_district_health_score',
     'reservoir': 'generate_district_health_score', 'alerts': 'generate_district_health_score',
@@ -335,6 +336,12 @@ def prewarm_model():
     try:
         # Pre-warm semantic memory embedding model
         memory_engine.search_memories("warmup", top_k=1)
+    except Exception:
+        pass
+    try:
+        # Embed the tool catalogue so the agent's first request doesn't pay for it
+        import agent_brain
+        agent_brain.warm()
     except Exception:
         pass
     try:
@@ -438,6 +445,7 @@ def _agent_context_section() -> str:
                 context_section += f"\n{kg_info}"
     except Exception:
         pass
+    context_section += _room_section()
     return context_section
 
 
@@ -521,13 +529,40 @@ def _fast_respond(prompt: str, speech: str, t0: float, save_memory: bool = True,
 _response_lock = threading.RLock()
 
 
-def generate_response(prompt: str, tts_callback=None) -> str:
+def generate_response(prompt: str, tts_callback=None, source: str = "text") -> str:
+    """source="voice" for words heard by the microphone (a spoken "confirm" is then owner-checked)."""
     with _response_lock:
         t0 = time.time()
-        confirmation_reply = core_tools.handle_confirmation_reply(prompt)
+        core_tools.begin_user_turn()
+        confirmation_reply = core_tools.handle_confirmation_reply(prompt, source=source)
         if confirmation_reply is not None:
             return _fast_respond(prompt, str(confirmation_reply), t0, tts_callback=tts_callback)
         return _generate_response_unlocked(prompt, tts_callback)
+
+
+_ACTION_VERBS = (
+    r"search|find|look up|look for|check|get|fetch|read|list|summari[sz]e|play|open|launch|close|save|send|"
+    r"message|text|tell|email|mail|reply|draft|remind|set|create|make|add|delete|move|rename|copy|block|book|"
+    r"schedule|cancel|turn|switch|start|stop|pause|skip|mute|lock|journal|remember|note|write|let me know|ping"
+)
+_RE_MULTI_STEP = [re.compile(p) for p in (
+    rf"\b(?:{_ACTION_VERBS})\b.+?\b(?:and|&)\s+(?:then\s+|also\s+)?(?:{_ACTION_VERBS})\b",  # check X and send Y
+    rf"\bif\b.+\b(?:{_ACTION_VERBS})\b",                       # if it rains, remind me
+    rf"\b(?:{_ACTION_VERBS})\b.+\bif\b",                       # remind me if ...
+    rf"\b(?:and then|after that|afterwards|once (?:that's|it's|you're) done)\s*,?\s*(?:{_ACTION_VERBS})\b",
+    rf"\bthen\s+(?:{_ACTION_VERBS})\b",
+)]
+
+
+# "open notepad and play believer": the fast path already splits these deterministically
+_RE_FAST_COMPOUND = re.compile(r"^(?:open|launch|start)\s+[\w .]+?\s+and\s+play\b")
+
+
+def _is_multi_step(lower: str) -> bool:
+    """Requests with two actions or a condition: keyword shortcuts would only do the first half."""
+    if len(lower.split()) < 5 or _RE_FAST_COMPOUND.search(lower):
+        return False
+    return any(p.search(lower) for p in _RE_MULTI_STEP)
 
 
 def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
@@ -540,6 +575,20 @@ def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
     p = persona_engine.get_active_persona()
     print(f"\n[{p.display_name} is thinking...]")
 
+    if not _match_intro(turn):
+        parts = _split_compound(turn.lower)
+        if parts:
+            return _run_compound(turn, parts)
+
+    if _native_agent_enabled() and _is_multi_step(turn.lower) and not _match_intro(turn):
+        print("[Router] Multi-step request, going straight to the agent.")
+        turn.must_act = True
+        return _agent_path(turn)
+    return _route_one(turn)
+
+
+def _route_one(turn) -> str:
+    """One self-contained request: the first routing stage to answer wins, else chat or the agent."""
     for stage in _ROUTING_STAGES:
         reply = stage(turn)
         if reply is not None:
@@ -547,13 +596,133 @@ def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
 
     if not _needs_tools(turn.prompt):
         return _chat_path(turn)
-    reply = _orchestrator_path(turn)
-    if reply is not None:
-        return reply
+    # The native agent chains steps itself; the orchestrator only helps the legacy loop
+    if not _native_agent_enabled():
+        reply = _orchestrator_path(turn)
+        if reply is not None:
+            return reply
     return _agent_path(turn)
 
 
+# ═══ Several independent things in one breath ═══
+# "play believer and set the volume to 40", "open notepad and chrome", "what's the weather and do I
+# have any meetings". Each half is an ordinary command the fast routes already handle in
+# milliseconds, so the sentence is split and each part routed on its own. This used to go to the
+# tool-calling agent: three model calls, most of a minute's token allowance, and in testing it
+# either ran out of allowance mid-way ("I couldn't finish that") or did something else entirely
+# (opened a YouTube link for "play some lofi", resumed playback for "open spotify").
+# The agent still gets anything where one step needs the result of another.
+
+_RE_COMPOUND_SPLIT = re.compile(
+    r"\s*(?:[,;]\s*and then\s+|[,;]\s*and also\s+|[,;]\s*then\s+|[,;]\s*and\s+|\s+and then\s+|\s+and also\s+|"
+    r"\s+after that\s+|\s+then\s+|\s+also\s+|\s+and\s+|\s*;\s*|\s*,\s+)")
+_RE_STRONG_JOIN = re.compile(r"\b(?:and then|and also|after that|then|also)\b|;")
+_RE_COMMAND_START = re.compile(
+    r"^(?:open|launch|start|close|quit|play|pause|resume|skip|stop|set|turn|increase|decrease|lower|raise|reduce|mute|unmute|"
+    r"remind me|take a|take the|lock|check|show|tell me|read|search|switch|create|add|delete|dim|brighten|"
+    r"what|whats|what's|how|when|who|where|which|do i|did i|is there|are there|is it|will it|am i|have i)\b")
+_BARE_COMMANDS = {"pause", "resume", "skip", "mute", "unmute", "stop", "next", "previous"}
+# Commands whose argument is free text that may itself contain "and <verb>": "remind me to call mom and open the gate"
+_RE_FREE_TEXT_COMMAND = re.compile(
+    r"^(?:remind me|set a reminder|add (?:a )?(?:task|reminder|note)|note|remember|journal|tell \w+|send|message|text|whatsapp|"
+    r"email|mail|write|type|search|google|look up)\b")
+# A later step that uses an earlier step's result: that needs the agent
+_RE_DEPENDENT_STEP = re.compile(
+    r"\b(?:send|share|forward|summari[sz]e|save|email|mail|message|text|whatsapp|block|book|add|note|read|open|play|tell \w+)\s+"
+    r"(?:it|that|them|this|those|one|the result|the same)\b|\bif\b|\bwhen it\b|\bonce\b|\bunless\b")
+_RE_POLITE_LEAD = re.compile(r"^(?:(?:hey|ok|okay|please|can you|could you|will you|would you|jarvis|alfred|friday|just|first|now)[, ]+)+")
+_INHERIT_VERBS = ("open", "launch", "start", "close")
+
+
+def _is_command_clause(clause: str) -> bool:
+    return clause in _BARE_COMMANDS or (len(clause.split()) >= 2 and bool(_RE_COMMAND_START.match(clause)))
+
+
+def _split_compound(lower: str):
+    """["play believer", "set the volume to 40"] for a sentence of independent commands, else None."""
+    text = _RE_POLITE_LEAD.sub("", lower.strip())
+    if len(text.split()) < 3 or _RE_DEPENDENT_STEP.search(text):
+        return None
+    if _RE_KNOWLEDGE.match(text):
+        return None  # "who won the world cup and what was the score" is one question, not two searches
+    parts = [p.strip(" ,.") for p in _RE_COMPOUND_SPLIT.split(text)]
+    parts = [_RE_POLITE_LEAD.sub("", p) for p in parts if p]
+    if not 2 <= len(parts) <= 4:
+        return None
+    # "open notepad and chrome": the second half borrows the verb
+    for i in range(1, len(parts)):
+        verb = parts[i - 1].split()[0]
+        if verb in _INHERIT_VERBS and not _is_command_clause(parts[i]) and len(parts[i].split()) <= 3:
+            parts[i] = f"{verb} {parts[i]}"
+    if not all(_is_command_clause(p) for p in parts):
+        return None
+    if _RE_FREE_TEXT_COMMAND.match(parts[0]) and not _RE_STRONG_JOIN.search(text):
+        return None      # could be one reminder / message whose text contains "and"
+    return parts
+
+
+_RE_REPEATED_LEAD_IN = re.compile(
+    r"^(?:right away|here's what i found|done|certainly|of course|very well|very good)[,]?\s+(?:sir|boss|master \w+|mr\.? \w+)[.;,]\s+",
+    re.IGNORECASE)
+
+
+def _run_compound(turn, parts: list) -> str:
+    print(f"[Router] {len(parts)} separate requests: {parts}")
+    position = [0]
+
+    def tidy(sentence: str) -> str:
+        # "Right away, sir." once is polite; before every part it is a tic
+        text = str(sentence)
+        if position[0] > 0:
+            trimmed = _RE_REPEATED_LEAD_IN.sub("", text)
+            if trimmed:
+                text = trimmed[:1].upper() + trimmed[1:]
+        return text
+
+    def speak(sentence):
+        # a part that turns out not to be for him must not be read out as "[IGNORE]"
+        if turn.tts_callback and str(sentence).strip() != "[IGNORE]":
+            turn.tts_callback(tidy(sentence))
+
+    replies = []
+    for i, part in enumerate(parts):
+        position[0] = i
+        sub = _Turn(part, turn.t0, speak if turn.tts_callback else None)
+        try:
+            reply = _route_one(sub)
+        except Exception as e:
+            print(f"[Router] '{part}' failed: {e}")
+            reply = f"I couldn't do the part about {part}."
+            speak(reply)
+        if reply and str(reply).strip() != "[IGNORE]":
+            replies.append(tidy(str(reply).strip()))
+    if not replies:
+        return "[IGNORE]"
+    return " ".join(replies)
+
+
 _RE_LEADING_FILLER = re.compile(r'^(?:(?:um+|uh+|erm|hmm+|so|okay|ok)[,.]?\s+)+')
+
+
+# Hindi-script command words -> the Hinglish spellings the fast paths match ("गाना बजाओ" -> "gaana bajao").
+# Only this small command vocabulary is converted; anything else is left for the LLM as written.
+_DEVANAGARI_WORDS = {
+    'गाना': 'gaana', 'गाने': 'gaane', 'गान': 'gaana', 'बजाओ': 'bajao', 'चलाओ': 'chalao', 'सुनाओ': 'sunao',
+    'लगाओ': 'lagao', 'बंद': 'band', 'करो': 'karo', 'शुरू': 'shuru', 'अगला': 'agla', 'पिछला': 'pichla',
+    'रोको': 'ruko', 'चालू': 'chalu', 'मेरा': 'mera', 'मेरे': 'mere', 'कुछ': 'kuch', 'कौन': 'kaun', 'सा': 'sa',
+    'है': 'hai', 'ये': 'ye', 'यह': 'ye', 'याद': 'yaad', 'दिलाना': 'dilana', 'दिलाओ': 'dilao', 'मिनट': 'minute',
+    'घंटे': 'ghante', 'में': 'mein', 'कल': 'kal', 'का': 'ka', 'शेड्यूल': 'schedule', 'बताओ': 'batao',
+    'मौसम': 'mausam', 'पॉज़': 'pause', 'रोकिए': 'ruko', 'वापस': 'wapas',
+}
+_RE_DEVANAGARI = re.compile(r'[\u0900-\u097F]')
+
+
+def _romanize_commands(text: str) -> str:
+    """Swap known Hindi-script command words for Hinglish; text without Devanagari is returned untouched."""
+    if not _RE_DEVANAGARI.search(text):
+        return text
+    words = re.split(r'[\s\u0964,.?!]+', text)
+    return ' '.join(_DEVANAGARI_WORDS.get(w, w) for w in words if w)
 
 
 class _Turn:
@@ -567,7 +736,7 @@ class _Turn:
     def set_prompt(self, prompt: str):
         self.prompt = prompt
         # Whisper adds end punctuation and keeps fillers: "Um, what time is it?"
-        self.lower = _RE_LEADING_FILLER.sub('', prompt.lower().strip()).rstrip('.?!, ')
+        self.lower = _romanize_commands(_RE_LEADING_FILLER.sub('', prompt.lower().strip()).rstrip('.?!, '))
 
     def reply(self, speech: str, save_memory: bool = True, speak: bool = True) -> str:
         """Finish the turn through _fast_respond (history, memory, log, TTS)."""
@@ -746,8 +915,85 @@ def _reply_canned(turn, canned):
     return turn.reply(canned, save_memory=False)
 
 
+# ═══ Room awareness: introductions and "who's here" ═══
+
+_RELATIONS = (
+    'best friend', 'girlfriend', 'boyfriend', 'grandmother', 'grandfather', 'grandma', 'grandpa',
+    'brother', 'sister', 'friend', 'mom', 'mum', 'mother', 'dad', 'father', 'cousin', 'wife', 'husband',
+    'roommate', 'flatmate', 'colleague', 'uncle', 'aunt', 'son', 'daughter', 'partner', 'classmate',
+    'neighbour', 'neighbor', 'bhai', 'didi', 'mummy', 'papa', 'nephew', 'niece', 'teacher', 'boss',
+)
+_REL_ALT = '|'.join(re.escape(r) for r in sorted(_RELATIONS, key=len, reverse=True))
+_RE_INTRO = re.compile(
+    rf"\b(?:this is|this's|that's|that is|meet|say hi to|say hello to|here's|here is)\s+"
+    rf"(?:my\s+)?(?:(?P<rel>{_REL_ALT})\s*,?\s*)?(?P<name>[a-z][a-z'-]{{1,20}})\b",
+    re.IGNORECASE,
+)
+_RE_THEIR_NAME = re.compile(r"\b(?:his|her|their|the) name(?:'s| is)\s+(?P<name>[a-z][a-z'-]{1,20})\b", re.IGNORECASE)
+_RE_FORGET_PERSON = re.compile(r"\bforget (?:about )?(?P<name>[a-z][a-z'-]{1,20})(?:'s)? face\b")
+_NOT_NAMES = frozenset((
+    'my', 'the', 'a', 'an', 'it', 'is', 'not', 'so', 'very', 'really', 'what', 'how', 'just', 'here',
+    'there', 'him', 'her', 'them', 'me', 'you', 'alfred', 'jarvis', 'friday', 'and', 'who', 'one', 'guy',
+))
+_WHO_HERE_PHRASES = (
+    "who's here", 'who is here', 'who is in the room', "who's in the room", 'who do you see',
+    'do you see anyone', 'who came', 'who was here', 'who visited', 'who stopped by', 'anyone here',
+    'who is with me', "who's with me", 'who all are here',
+)
+
+
+def _match_intro(turn):
+    try:
+        import room_awareness
+        if not room_awareness.has_unintroduced_guest():
+            return None
+    except Exception:
+        return None
+    # Search the original text so we can see whether the name was capitalised
+    m = _RE_INTRO.search(turn.prompt) or _RE_THEIR_NAME.search(turn.prompt)
+    if not m:
+        return None
+    name = m.group('name')
+    if name.lower() in _NOT_NAMES or name.lower() in _RELATIONS:
+        return None
+    # "this is great" is not an introduction: need a relation, "meet ...", or a capitalised name
+    explicit = m.groupdict().get('rel') or re.match(r"(?i)(meet|say h)", m.group(0))
+    if not explicit and not name[0].isupper() and m.re is _RE_INTRO:
+        return None
+    return m
+
+
+def _reply_intro(turn, match):
+    import room_awareness
+    rel = (match.groupdict().get('rel') or '').lower()
+    reply = room_awareness.introduce(match.group('name'), rel)
+    return turn.reply(reply, save_memory=False) if reply else None
+
+
+def _match_forget_person(turn):
+    return _RE_FORGET_PERSON.search(turn.lower)
+
+
+def _reply_forget_person(turn, match):
+    import people_engine
+    name = match.group('name').title()
+    p = persona_engine.get_active_persona()
+    if people_engine.forget_person(name):
+        return turn.reply(f"Done, {p.honorific}. I've forgotten {name}'s face.", save_memory=False)
+    return turn.reply(f"I don't have anyone called {name} on record, {p.honorific}.", save_memory=False)
+
+
+def _reply_who_here(turn, _match):
+    # The chat path's system prompt carries room_awareness.context_summary()
+    return _chat_path(turn)
+
+
 _PRELUDE_ROUTES = [
     (lambda turn: turn.lower in _TIME_QUERIES, _reply_current_time),
+    # Before canned replies: "say hi to my brother Rohan" must not become a greeting
+    (_match_intro, _reply_intro),
+    (_match_forget_person, _reply_forget_person),
+    (_contains_any(*_WHO_HERE_PHRASES), _reply_who_here),
     (_is_awaiting_study_confirmation, _reply_study_confirmation),
     # Stop first: "stop study mode" contains the start phrase "study mode"
     (_contains_any(*_STUDY_STOP_PHRASES), _reply_study_stop),
@@ -828,13 +1074,41 @@ def _reply_schedule_event(turn, _match):
     return turn.reply(tool_result)
 
 
+_RE_FIRST_PERSON = re.compile(r"^(?:i|i'm|im|i've|ive|we|he|she|they)\b")
+
+
+def _hinglish_dates(text: str) -> str:
+    """'kal ka schedule' -> 'tomorrow ka schedule' ('kal' is yesterday only with a past marker)"""
+    if re.search(r'\bkal\b', text):
+        past = re.search(r'\b(?:beet\w*|gaya|guzar\w*|pehle|tha|thi|the)\b', text)
+        text = re.sub(r'\bkal\b', 'yesterday' if past else 'tomorrow', text)
+    return text
+
+
+_CAL_STRONG_SIGNALS = ('schedule', 'calendar', 'agenda', 'meeting', 'event', 'appointment', 'plans', 'free', 'busy',
+                       "what's on", 'whats on', 'what is on', 'am i doing', 'do i have', 'got anything')
+_RE_PAST_OR_MARKET = re.compile(r"\b(?:stock|shares?|trading|price|market|nifty|sensex|did i|last (?:mon|tues|wednes|thurs|fri|satur|sun)day)\b")
+
+
 def _match_calendar_date(turn):
     """Check the calendar first whenever a date is mentioned with calendar-ish intent."""
     if _detect_tool_shortcut(turn.lower) or _match_stock_quote(turn) or _match_stock_forecast(turn):
         return None  # "what's the weather today" is about the weather, not the calendar
-    date_match = _RE_CAL_DATE.search(turn.lower)
-    has_cal_intent = any(sig in turn.lower for sig in _CAL_INTENT_SIGNALS) or len(turn.lower.split()) <= 4
-    return date_match if date_match and has_cal_intent else None
+    text = _hinglish_dates(turn.lower)
+    date_match = _RE_CAL_DATE.search(text)
+    # a short utterance only counts as a query when it isn't a statement about the speaker ("I skipped breakfast today")
+    short_query = len(text.split()) <= 4 and not _RE_FIRST_PERSON.match(text)
+    has_cal_intent = any(sig in text for sig in _CAL_INTENT_SIGNALS) or short_query
+    if not (date_match and has_cal_intent):
+        return None
+    # "how is reliance stock doing today", "what did i have for dinner last tuesday": a date
+    # word plus a vague "what/doing" is not a calendar question. Longer sentences need a real
+    # calendar word; the agent (which has the calendar tools) takes the rest.
+    if len(text.split()) > 6 and not any(sig in text for sig in _CAL_STRONG_SIGNALS):
+        return None
+    if _RE_PAST_OR_MARKET.search(text):
+        return None
+    return date_match
 
 
 def _reply_calendar_date(turn, date_match):
@@ -872,15 +1146,130 @@ _CALENDAR_ROUTES = [
 
 # ═══ Stage 3: keyword tool shortcuts ═══
 
+_RE_NEWS_ABOUT = re.compile(
+    r"\b(?:news|headlines|updates?|happening|going on)\s+(?:on|about|from|in|at|for|of|regarding|with|around|related to)\s+(?:the\s+)?(.+)$")
+_RE_NEWS_BEFORE = re.compile(r"^(.+?)\s+(?:news|headlines)\b")
+_RE_NEWS_LEAD = re.compile(
+    r"^(?:(?:hey|ok|okay|so|please|can you|could you|will you|tell me|give me|show me|read me|get me|fetch|"
+    r"what(?:'s| is| are)?|whats|is there|are there|do you have|have you got|got|any|some|the|me|"
+    r"today'?s|todays|latest|recent|new|top|breaking|current|more|about|on)\s+)+")
+_RE_NEWS_TAIL = re.compile(r"\s+(?:today|now|right now|please|lately|recently|this (?:week|morning|evening)|sir|for me|there)$")
+_NEWS_NOT_A_TOPIC = {"", "the", "world", "the world", "any", "some", "new", "latest", "today", "it", "me", "that", "this",
+                     "what", "whats", "what's", "the latest", "good", "bad", "big", "your", "my"}
+
+
+def _news_topic(lower: str) -> str:
+    """What the news should be about: "any news on chikkamagaluru" -> "chikkamagaluru",
+    "latest tech news" -> "tech", "what's the news today" -> "world"."""
+    text = lower.strip().rstrip("?.! ")
+    m = _RE_NEWS_ABOUT.search(text)
+    topic = m.group(1) if m else ""
+    if not topic:
+        m = _RE_NEWS_BEFORE.search(text)
+        topic = m.group(1) if m else ""
+    for _ in range(3):
+        cleaned = _RE_NEWS_TAIL.sub("", _RE_NEWS_LEAD.sub("", topic + " ").strip()).strip()
+        if cleaned == topic:
+            break
+        topic = cleaned
+    topic = topic.strip(" ,.'\"")
+    return "world" if topic in _NEWS_NOT_A_TOPIC else topic
+
+
+_RE_NOT_A_REPORT = re.compile(r"^(?:why|what|how|who|when|where|is|are|can|will|should|explained|opinion|analysis|watch|live|photos?|video|quiz)\b|takeaways|\?$",
+                              re.IGNORECASE)
+
+
+def _spoken_news(label: str, items: list, persona) -> str:
+    """
+    The top stories as he would say them: the real headlines, newest first, nothing added.
+
+    A model used to paraphrase these. It read well and was wrong: in testing it attached
+    "the government is investigating" to a factory accident and merged two separate accidents
+    into one. For news, the headline as published is the only wording known to be true, so
+    it is spoken as written. Explainers, opinion pieces and question headlines are passed over
+    when there are enough plain reports.
+    """
+    h = persona.honorific
+    where = "" if label == "world" else f" in {label}" if label in ("technology", "science", "business", "health", "sports", "entertainment") else f" from {label}"
+    reports = [it for it in items if not _RE_NOT_A_REPORT.search(it["title"].strip())]
+    chosen = (reports if len(reports) >= 2 else items)[:3]
+    said = [re.sub(r"\s*[|]\s*", ", ", it["title"]).strip().rstrip(".") for it in chosen]
+    # "Chikkamagaluru: woman killed..." right after "from Chikkamagaluru" says the place twice
+    said = [re.sub(rf"^{re.escape(label)}\s*:\s*", "", t, flags=re.IGNORECASE) for t in said]
+    said = [t[:1].upper() + t[1:] for t in said if t]
+    age = chosen[0].get("age") or ""
+    lead = f"The latest{where}, {h}" + (f", from {age}" if age else "") + f": {said[0]}."
+    if len(said) > 1:
+        lead += f" Also: {said[1]}."
+    if len(said) > 2:
+        lead += f" And: {said[2]}."
+    return lead
+
+
+def _reply_news(turn: _Turn):
+    """News on what was actually asked about, newest first, spoken as sentences."""
+    topic = _news_topic(turn.lower)
+    print(f"[Fast-path] News about: {topic!r}")
+    persona = persona_engine.get_active_persona()
+    # Through the tool layer like every other tool call, then spoken from its numbered list
+    text = str(core_tools.execute_tool("get_news", {"topic": topic}))
+    _safe_print(f"       Result: {text}")
+    if text.startswith("Failed to fetch news"):
+        return turn.reply(f"I couldn't reach the news feed just now, {persona.honorific}.", save_memory=False)
+    if text.startswith("No recent news found"):
+        return turn.reply(f"I found nothing recent on {topic}, {persona.honorific}.", save_memory=False)
+    heading, _, body = text.partition("\n")
+    m = re.match(r"Latest news on (.+?) \(newest first\):", heading)
+    label = m.group(1) if m else "world"
+    items = []
+    for line in body.splitlines():
+        lm = re.match(r"\d+\.\s+(.*?)(?:\s+\(([^()]*)\))?$", line.strip())
+        if lm and lm.group(1):
+            age = (lm.group(2) or "").split(", ")[-1]
+            items.append({"title": lm.group(1), "age": age if re.search(r"ago|yesterday", age) else ""})
+    if not items:
+        return turn.reply(f"Here's what I found, {persona.honorific}. {text}")
+    return turn.reply(_spoken_news(label, items, persona))
+
+
+_RE_WEATHER_PLACE = re.compile(
+    r"\b(?:in|at|for|of)\s+((?!the\b|my\b|here\b|this\b|today\b|tomorrow\b)[a-z][a-z .'-]{1,40}?)"
+    r"(?:\s+(?:right now|now|today|tonight|tomorrow|currently|this (?:week|weekend|evening|morning|afternoon)|like))*[?.! ]*$")
+
+
+_RE_WTTR = re.compile(r"^(?P<place>[^:]+):\s*(?P<sky>[^,]+?)\s*,\s*\+?(?P<temp>-?\d+)°C,\s*feels like\s*\+?(?P<feels>-?\d+)°C,\s*humidity\s*(?P<hum>\d+)%")
+
+
+def _spoken_shortcut(tool: str, result: str) -> str:
+    """One natural sentence for the tools whose raw output is short and factual."""
+    honorific = persona_engine.get_active_persona().honorific
+    m = _RE_WTTR.match(result) if tool == 'check_weather' else None
+    if m:
+        place = m.group('place').strip().title()
+        feels = "" if m.group('feels') == m.group('temp') else f", though it feels like {m.group('feels')}"
+        return f"It's {m.group('temp')} degrees and {m.group('sky').strip().lower()} in {place}{feels}, {honorific}. Humidity is {m.group('hum')} percent."
+    if "\n" not in result and len(result) <= 140:
+        return result  # already a sentence ("Battery is at 59%, on battery, ...")
+    return f"Here's what I found, {honorific}. {result}"
+
+
 def _route_tool_shortcut(turn: _Turn):
     """Obvious single-tool keyword (weather, news, battery...): run it, no LLM."""
     shortcut_tool = _detect_tool_shortcut(turn.prompt)
     if not shortcut_tool:
         return None
     print(f"[Fast-path] Detected tool shortcut: {shortcut_tool}")
-    tool_result = core_tools.execute_tool(shortcut_tool, {})
+    if shortcut_tool == 'get_news':
+        return _reply_news(turn)
+    kwargs = {}
+    if shortcut_tool == 'check_weather':
+        place = _RE_WEATHER_PLACE.search(turn.lower)
+        if place:
+            kwargs = {"city": place.group(1).strip().title()}  # "weather in bengaluru", not the home city
+    tool_result = core_tools.execute_tool(shortcut_tool, kwargs)
     _safe_print(f"       Result: {tool_result}")
-    return turn.reply(f"Here's what I found, sir. {tool_result}")
+    return turn.reply(_spoken_shortcut(shortcut_tool, str(tool_result)))
 
 
 # ═══ Stage 2b: regex / keyword fast paths (run after keyword shortcuts) ═══
@@ -984,13 +1373,14 @@ def _reply_play(turn, _match):
         return _play_daily_rotation(turn, f"[Fast-path] Daily rotation request via play: '{song_query}'")
 
     honorific = persona_engine.get_active_persona().honorific
-    if song_query.lower() in _GENERIC_MUSIC_TERMS:
+    kind, wanted = core_tools.interpret_music_request(song_query)
+    if kind == "generic" or song_query.lower() in _GENERIC_MUSIC_TERMS:
         print(f"[Fast-path] Generic music request detected: '{song_query}' -> playing mood/curated music")
         core_tools.execute_tool("play_music_by_mood", {})
         return turn.reply(f"Right away, {honorific}. Playing some music for you.")
-    print(f"[Fast-path] Detected music request: {song_query}")
-    core_tools.execute_tool("play_music", {"song_query": song_query})
-    return turn.reply(f"Playing {song_query} for you, {honorific}.")
+    print(f"[Fast-path] Detected music request: {wanted}")
+    core_tools.execute_tool("play_music", {"song_query": wanted})
+    return turn.reply(f"Playing {wanted} for you, {honorific}.")
 
 
 _SPOTIFY_NOW_PLAYING = ['what am i playing', 'what\'s playing', 'whats playing', 'what am i listening', 'currently playing', 'now playing', 'what song is this', 'which song', 'on spotify', 'kaun sa gaana hai', 'kya chal raha hai']
@@ -1002,6 +1392,7 @@ _SPOTIFY_PREVIOUS = ['previous song', 'previous track', 'go back', 'last song', 
 
 # One-word controls only count as the command itself ("pause", "skip it"), never
 # mid-sentence ("update my resume", "take a pause and think", "meeting chalu karo").
+_CONTROL_FILLERS = {'it', 'this', 'that', 'now', 'please', 'one', 'song', 'track', 'music', 'again', 'sir'}
 _BARE_SPOTIFY_TRIGGERS = {'pause', 'resume', 'unpause', 'skip', 'previous', 'go back', 'band karo', 'chalu karo'}
 
 
@@ -1012,7 +1403,8 @@ def _spotify_trigger(phrases):
             if p not in _BARE_SPOTIFY_TRIGGERS:
                 if p in turn.lower:
                     return True
-            elif text == p or (text.startswith(p + ' ') and len(text.split()) <= len(p.split()) + 1):
+            elif text == p or (text.startswith(p + ' ') and len(text.split()) <= len(p.split()) + 1
+                               and text.split()[-1] in _CONTROL_FILLERS):
                 return True
         return False
     return matcher
@@ -1054,6 +1446,23 @@ _LIST_REMINDER_PREFIXES = ('list reminders', 'show reminders', 'what are my remi
 _GENERAL_REMINDER_PREFIXES = ["remind me to ", "remind me about ", "add task ", "add reminder "]
 
 
+_NUM_WORDS = {
+    'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7,
+    'eight': 8, 'nine': 9, 'ten': 10, 'fifteen': 15, 'twenty': 20, 'thirty': 30, 'forty five': 45,
+    'forty-five': 45, 'sixty': 60,
+}
+_RE_NUM_WORD_UNIT = re.compile(
+    r'\b(' + '|'.join(sorted(map(re.escape, _NUM_WORDS), key=len, reverse=True)) + r')\s+(?=(?:mins?|minutes?|hours?|hrs?)\b)',
+    re.IGNORECASE)
+
+
+def _normalise_amounts(text: str) -> str:
+    """'in an hour' -> 'in 1 hour', 'in ten minutes' -> 'in 10 minutes', 'half an hour' -> '30 minutes'.
+    Only words directly before a time unit are converted, so the reminder topic is left alone."""
+    text = re.sub(r'\bhalf an hour\b|\bhalf hour\b|\badha ghanta\b', '30 minutes', text, flags=re.IGNORECASE)
+    return _RE_NUM_WORD_UNIT.sub(lambda m: f"{_NUM_WORDS[m.group(1).lower()]} ", text)
+
+
 def _timed_reminder_patterns(unit: str):
     """'remind me to X in N <unit>', 'remind me in N <unit> to X', and 'set a reminder' forms."""
     return [re.compile(p, re.IGNORECASE) for p in (
@@ -1061,17 +1470,21 @@ def _timed_reminder_patterns(unit: str):
         rf'remind me in\s+(\d+)\s*{unit}\s*(?:to|about)?\s+(.+)',
         rf'set (?:a )?reminder (?:for|to|about)?\s*(.+?)\s+in\s+(\d+)\s*{unit}',
         rf'set (?:a )?reminder in\s+(\d+)\s*{unit}\s*(?:for|to|about)?\s*(.+)',
+        # Hinglish: "5 minute mein yaad dilana paani peena hai" / "yaad dilana paani peena 5 minute baad"
+        rf'(\d+)\s*{unit}\s*(?:mein|me|baad)\s*(?:mujhe\s+)?yaad\s+dila(?:na|o|dena)\s+(.+)',
+        rf'yaad\s+dila(?:na|o|dena)\s+(.+?)\s+(\d+)\s*{unit}\s*(?:mein|me|baad)',
     )]
 
 
-_RE_REMIND_MINUTES = _timed_reminder_patterns(r'(?:mins?|minutes?|m\b)')
-_RE_REMIND_HOURS = _timed_reminder_patterns(r'(?:hours?|hrs?|h\b)')
+_RE_REMIND_MINUTES = _timed_reminder_patterns(r'(?:mins?|minutes?|minute|m\b)')
+_RE_REMIND_HOURS = _timed_reminder_patterns(r'(?:hours?|hrs?|ghant[ea]|h\b)')
 
 
 def _match_first(patterns):
     def matcher(turn):
+        text = _normalise_amounts(turn.lower)
         for pattern in patterns:
-            match = pattern.search(turn.lower)
+            match = pattern.search(text)
             if match:
                 return match
         return None
@@ -1316,6 +1729,9 @@ def _reply_web_search(turn, _match):
     if query.startswith("for "):
         query = query[4:].strip()
     print(f"[Fast-path] Web search: '{query}'")
+    if _native_agent_enabled():
+        turn.must_act = True  # "search ..." always means: actually search, then answer
+        return _agent_path(turn)
     tool_result = core_tools.execute_tool("search_web", {"query": query})
     return turn.reply(f"Here's what I found on the web, sir. {tool_result}")
 
@@ -1345,10 +1761,17 @@ def _match_knowledge_question(turn):
     """Who/what/why... questions not about the user or the assistant."""
     if any(ref in f' {turn.lower} ' for ref in _SELF_REFS):
         return None
+    if re.match(r'what\s+(?:a|an)\b', turn.lower) and '?' not in turn.prompt:
+        return None  # exclamation ("what a beautiful day"), not a question
     return _RE_KNOWLEDGE.match(turn.lower)
 
 
 def _reply_knowledge_question(turn, match):
+    if _native_agent_enabled():
+        # The agent answers settled facts itself and searches for anything current, then says
+        # the answer. This path used to read the raw search snippets aloud.
+        print("[Fast-path] Knowledge question -> agent")
+        return _agent_path(turn)
     query = match.group(2).strip("?!., ")
     prefix = match.group(1).strip()
     print(f"[Fast-path] Knowledge question: '{prefix} {query}' -> web search")
@@ -1359,7 +1782,25 @@ def _reply_knowledge_question(turn, match):
     return turn.reply(f"Here's what I found, sir. {tool_result}")
 
 
+_RE_MOVEMENT_TALK = re.compile(
+    r"^(?:(?:let'?s|we should|i(?:'ll| will| need to| have to| gotta| should)|time to)\s+)?"
+    r"(?:go|head|get|come)(?:\s+back)?\s+(?:home|to\s+(?:bed|sleep|work|class|college|school|office|the\s+(?:room|kitchen|gym|car)))$")
+
+
+def _match_movement_talk(turn):
+    """'go back home', 'let's head to bed': someone talking about where to go, not a music or app command."""
+    return _RE_MOVEMENT_TALK.match(turn.lower)
+
+
+def _reply_ignore_talk(turn, _match):
+    print("[Fast-path] Movement talk, not for me: ignoring.")
+    if turn.tts_callback:
+        turn.tts_callback("[IGNORE]")
+    return "[IGNORE]"
+
+
 _FAST_PATH_ROUTES = [
+    (_match_movement_talk, _reply_ignore_talk),
     # Apps and music
     (_starts_with_any("open ", "launch ", "start "), _reply_launch_app),
     (_match_daily_rotation, _reply_daily_rotation),
@@ -1439,6 +1880,73 @@ def _record_reply(turn: _Turn, speech: str) -> str:
     return speech
 
 
+def _room_section() -> str:
+    """Who's in the room and what the webcam noticed lately (room_awareness)."""
+    try:
+        import room_awareness
+        return room_awareness.context_summary()
+    except Exception:
+        return ""
+
+
+def _presence_section(user_title: str) -> str:
+    try:
+        import directed_speech_engine
+        return directed_speech_engine.presence_line(user_title)
+    except Exception:
+        return ""
+
+
+def _situation_section(user_title: str) -> str:
+    """
+    What is true right now, from state already in memory (no network, no model): the time, what
+    he has been doing and for how long, the focus session, the next meeting, a low battery.
+    A reply can only be specific if it is given specifics; without this block the model had
+    nothing but the question, and answered like a search engine.
+    """
+    from datetime import datetime, timezone
+    now = datetime.now()
+    lines = [f"Now: {now.strftime('%A %d %B %Y, %H:%M')}."]
+    try:
+        activity = getattr(shared, "context_current_activity", "idle")
+        since = getattr(shared, "context_activity_since", 0)
+        if activity and activity != "idle" and since:
+            mins = int((time.time() - since) / 60)
+            if 1 <= mins < 24 * 60:
+                lines.append(f"{user_title} has been {activity} for {mins} min.")
+    except Exception:
+        pass
+    try:
+        if getattr(shared, "omega_active", False):
+            left = int(getattr(shared, "omega_phase_remaining", 0) / 60)
+            phase = str(getattr(shared, "omega_phase", "focus")).replace("_", " ")
+            lines.append(f"Focus session running: {phase}, {left} min left, "
+                         f"{getattr(shared, 'omega_distractions', 0)} distractions so far.")
+    except Exception:
+        pass
+    try:
+        import sys
+        pe = sys.modules.get("proactive_engine")   # its cached calendar; never triggers a fetch
+        upcoming = [e for e in (getattr(pe, "_events", []) if pe else [])
+                    if e["start"] > datetime.now(timezone.utc)]
+        if upcoming:
+            ev = upcoming[0]
+            mins = int((ev["start"] - datetime.now(timezone.utc)).total_seconds() / 60)
+            lines.append(f"Next on the calendar: '{ev['summary']}' at {ev['start'].astimezone().strftime('%H:%M')} (in {mins} min).")
+    except Exception:
+        pass
+    try:
+        import psutil
+        batt = psutil.sensors_battery()
+        if batt and batt.percent <= 25 and not batt.power_plugged:
+            lines.append(f"Laptop battery is at {int(batt.percent)}% and not charging.")
+    except Exception:
+        pass
+    if len(lines) == 1 and not (5 <= now.hour < 23):
+        lines.append("It is late.")
+    return "\nSITUATION (true right now; use it, never read it out as a list):\n" + "\n".join(f"  - {l}" for l in lines)
+
+
 def _chat_context_sections(prompt: str, user_title: str) -> str:
     """Facts, semantic memories and knowledge-graph links for the chat prompt."""
     memory_section = ""
@@ -1464,7 +1972,7 @@ def _chat_context_sections(prompt: str, user_title: str) -> str:
             kg_section = f"\n{kg_info}"
     except Exception:
         pass
-    return f"{facts_section}{memory_section}{kg_section}"
+    return f"{_situation_section(user_title)}{facts_section}{memory_section}{kg_section}{_room_section()}{_presence_section(user_title)}"
 
 
 def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
@@ -1483,12 +1991,39 @@ def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
 {mood_instruction}
 
 INTELLIGENCE & BEHAVIOR GUIDELINES:
-1. You are exceptionally intelligent, articulate, witty, and loyal. You think deeply, reason accurately, and speak with confidence, warmth, and charm.
+1. Sound like yourself, not like a help page. Answer first, in your own voice. Never open by restating the question or with filler ("Certainly!", "Great question", "Sure, I can help with that"), and never close with a stock offer ("Let me know if...", "How can I assist?", "Is there anything else?").
+1b. Be specific. A good reply contains something only you could say here and now: a figure, a name, a time, a detail from the SITUATION or from what you remember about {user_title}. If you have nothing specific to add, say less; a short exact answer beats a long vague one. Vary how you begin; do not start every reply with the honorific.
 2. If asked about facts, technical concepts, or general knowledge, explain clearly and insightfully. If recent verification is required, provide what you know and naturally offer to search the web if desired. Never give robotic cop-out refusals.
 3. {user_title} lives in {os.getenv("ALFRED_USER_LOCATION", "an undisclosed location")}.
-4. If the user appears to be talking to someone else in the background, or says something completely random that isn't directed at you, reply with EXACTLY the word "[IGNORE]". Do not say anything else.
-5. Answer conversationally, concisely, and punchily (typically 1 to 3 sentences for natural voice delivery), but never sacrifice substance, wit, or intelligence.
-6. You must prepend your response with an emotional mood tag reflecting the context: [MOOD: happy], [MOOD: sad], [MOOD: alert], [MOOD: calm], [MOOD: angry], or [MOOD: thinking].{context}"""
+4. The microphone also hears things not meant for you: {user_title} talking to someone else in the room (often naming them: "papa, ...", "bro, ..."), on a phone call, presenting or reading slides aloud, or muttering to themselves, plus random background chatter (e.g. "no no, put it on the left side", "okay I'll message you tonight", "achha theek hai, baad mein baat karte hain", "hmm where did I keep that charger"). For those, reply with EXACTLY "[IGNORE]" and nothing else. Also [IGNORE] these unless {user_title} says your name or asks you something: exclamations and interjections ("damn that was close", "what a beautiful day"), one side of a phone call or chat ("yeah I'll call you back later", "haan haan main aa raha hoon"), and plain statements about their past or plans told to nobody in particular ("I was playing football with the boys", "I skipped breakfast today"). Answer it when it is a question, a request, something said to you by name, {user_title} telling you how they feel or how their day went ("i had a long day at college", "I'm feeling a bit low", "my brain is fried"), or an opinion about a topic worth discussing ("artificial intelligence is so cool").
+4b. If a proper answer needs live information or an action on the computer (web search, news, weather, prices, files, apps, messages, email, calendar, reminders, the screen), reply with EXACTLY "[TOOLS]" and nothing else; a tool-using agent will take over.
+5. This is spoken aloud: one to three sentences, plain words, no lists, no markdown. Have a view when asked for one, and commit to it.
+6. Be situationally aware, like a seasoned chief of staff: use what you know about the room, the time, what {user_title} is doing and what you remember, without being asked. If a guest is present, include them graciously. When it genuinely helps, add one brief, specific suggestion; never pad answers with offers.
+7. You must prepend your response with an emotional mood tag reflecting the context: [MOOD: happy], [MOOD: sad], [MOOD: alert], [MOOD: calm], [MOOD: angry], or [MOOD: thinking].{context}"""
+
+
+_RE_SENTENCE_END = re.compile(r'[.!?\u2026]["\')\]]*\s+|\n+')
+_RE_NOT_AN_END = re.compile(r'(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|No|e\.g|i\.e)\.|\b[A-Z]\.|(?:^|\s)\d{1,2}\.)$')
+
+
+def _speakable_cut(text: str, opening: bool = False) -> int:
+    """
+    How much of the streamed text so far can go to the voice: up to the last complete
+    sentence (0 if there isn't one yet). "Mr. Stark", initials and "1." list markers are
+    not sentence ends. For the opening of a reply, the first comma will do: the voice
+    starts on "Certainly, sir," while the model is still writing the rest.
+    """
+    end = 0
+    for m in _RE_SENTENCE_END.finditer(text):
+        if not _RE_NOT_AN_END.search(text[:m.end()].rstrip()):
+            end = m.end()
+    if end:
+        return end
+    if opening:
+        m = re.search(r',\s', text)
+        if m and 14 <= m.start() + 1 <= 70:
+            return m.end()
+    return 0
 
 
 def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=None) -> str:
@@ -1502,6 +2037,7 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
     )
     speech = ""
     sentence_buffer = ""
+    spoke_anything = False
     for chunk in response:
         if not (chunk.choices and chunk.choices[0].delta.content):
             continue
@@ -1517,12 +2053,21 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
             sentence_buffer = sentence_buffer.replace(full_match, "").lstrip()
             speech = speech.replace(full_match, "").lstrip()
 
-        # If we hit a sentence boundary, fire the callback
-        if any(sentence_buffer.endswith(p) for p in ['. ', '! ', '? ', '\n']):
-            if tts_callback and sentence_buffer.strip():
-                tts_callback(sentence_buffer.strip())
-            sentence_buffer = ""
+        # Hand every finished sentence to the voice while the model is still writing the next.
+        # (The old check asked whether the text so far ENDED in ". "; the model sends "." and
+        # " Next" as separate tokens, so it never did, and nothing was spoken until the whole
+        # reply had been generated.)
+        if tts_callback and not sentence_buffer.lstrip().startswith('['):
+            cut_at = _speakable_cut(sentence_buffer, opening=not spoke_anything)
+            if cut_at:
+                piece = sentence_buffer[:cut_at].strip()
+                sentence_buffer = sentence_buffer[cut_at:]
+                if piece:
+                    tts_callback(piece)
+                    spoke_anything = True
 
+    if "[TOOLS]" in speech:
+        return "[TOOLS]"  # handed to the agent; never spoken
     if sentence_buffer.strip() and tts_callback:
         tts_callback(sentence_buffer.strip())
 
@@ -1539,10 +2084,14 @@ def _chat_path(turn: _Turn) -> str:
     _push_user_turn(turn.prompt)
     client, model_name = shared.get_brain(smart=True)
     chat_system = _build_chat_system_prompt(turn.prompt, model_name)
-    messages = [{'role': 'system', 'content': chat_system}] + _conversation_history[-6:]
+    messages = [{'role': 'system', 'content': chat_system}] + _conversation_history[-12:]
 
     try:
         speech = _stream_chat_reply(client, model_name, messages, turn.tts_callback)
+        if speech == "[TOOLS]":
+            print("[Chat-path] Needs tools, handing over to the agent.")
+            _conversation_history.pop()
+            return _agent_path(turn)
         if speech == "[IGNORE]":
             print(f"\n[Chat-path] Ignored background chatter. ({time.time()-turn.t0:.1f}s)")
             # Remove the user's junk prompt from history so it doesn't pollute context
@@ -1624,7 +2173,7 @@ def _run_agent_tools(agent: str, tools: list):
         print(f"       Result: {res}")
         if res.startswith("CONFIRMATION REQUIRED"):
             return results, has_error, res.replace("CONFIRMATION REQUIRED: ", "")
-        results.append(f"Result from {tool_name}: {res}")
+        results.append(f"Result from {tool_name}: {core_tools.wrap_untrusted(tool_name, res)}")
         if "Error" in res or "not found" in res:
             has_error = True
     return results, has_error, ""
@@ -1663,8 +2212,41 @@ def _agent_step(agent: str, messages: list):
     return "", False
 
 
+def _native_agent_enabled() -> bool:
+    return os.getenv("ALFRED_AGENT_MODE", "native").strip().lower() != "legacy"
+
+
+def _native_agent_path(turn: _Turn):
+    """One agent, native tool calling, several steps (agent_brain). None -> use the legacy loop."""
+    import agent_brain
+    persona = persona_engine.get_active_persona()
+    title = persona.get_title(USER_NAME)
+    history = list(_conversation_history)
+    try:
+        result = agent_brain.run(turn.prompt, history, persona, title,
+                                 context=_chat_context_sections(turn.prompt, title),
+                                 tts_callback=turn.tts_callback, must_act=getattr(turn, "must_act", False))
+    except Exception as e:
+        print(f"[Agent] Native agent crashed, falling back: {e}")
+        return None
+    if result is None:
+        return None
+    speech = result["speech"]
+    if speech.strip() == "[IGNORE]":
+        print(f"\n[Agent] Ignored background chatter. ({time.time()-turn.t0:.1f}s)")
+        if turn.tts_callback:
+            turn.tts_callback("[IGNORE]")
+        return "[IGNORE]"
+    _push_user_turn(turn.prompt)
+    return _record_reply(turn, speech)
+
+
 def _agent_path(turn: _Turn) -> str:
-    """Delegate to a keyword-selected sub-agent running the JSON tool loop."""
+    """Native tool-calling agent; the keyword-selected JSON sub-agents are the fallback."""
+    if _native_agent_enabled():
+        reply = _native_agent_path(turn)
+        if reply is not None:
+            return reply
     print("[Manager] Analyzing task to delegate...")
     _push_user_turn(turn.prompt)
     target_agent = _select_agent(turn.lower)

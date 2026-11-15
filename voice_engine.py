@@ -8,6 +8,14 @@ import ctypes
 import time
 import threading
 import queue as thread_queue
+from collections import deque
+
+# TTS_ENGINE / TTS_VOICE are read at import: make sure .env is in place whoever imports us first
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except Exception:
+    pass
 
 # Ensure UTF-8 console output on Windows to support Devanagari Hindi characters without crashing
 if sys.platform == "win32":
@@ -86,6 +94,8 @@ def _get_kokoro_pipeline():
         return None
 
 try:
+    if os.getenv("TTS_ENGINE", "auto").strip().lower() == "edge":
+        raise RuntimeError("not loaded: TTS_ENGINE=edge")
     import kokoro
     import soundfile as sf
     KOKORO_AVAILABLE = True
@@ -97,6 +107,290 @@ except Exception as e:
 # ── Audio Cache System ──
 AUDIO_CACHE_DIR = os.path.join(os.path.dirname(__file__), "Alfred_Workspace", "audio_cache")
 os.makedirs(AUDIO_CACHE_DIR, exist_ok=True)
+
+# Kokoro on CPU costs ~0.75 s per clip plus ~13 ms per character, so a 100-character
+# opening sentence keeps you waiting ~2 s. Speaking the first clause on its own
+# ("Certainly, sir.") gets audio out in under a second while the rest synthesises.
+_RE_FIRST_CLAUSE = re.compile(r"[,;:](?=\s)|\s[-–—]\s")
+_RE_CLAUSE_WORD = re.compile(r"\s(?:and|but|because|which|while|so|when|although|unless)\s", re.IGNORECASE)
+FIRST_CLAUSE_MIN_TEXT = 36
+
+# Which engine speaks. "auto": Kokoro (offline) when installed, else Edge. "edge": always
+# Microsoft Edge neural voices (TTS_VOICE) - needs internet, but on a CPU-only machine it returns
+# a whole sentence in ~1.2 s where Kokoro needs 2-3 s. "kokoro": same as auto.
+TTS_ENGINE = os.getenv("TTS_ENGINE", "auto").strip().lower()
+try:
+    KOKORO_SPEED = float(os.getenv("TTS_KOKORO_SPEED", "0.9"))
+except ValueError:
+    KOKORO_SPEED = 0.9
+
+EDGE_HEDGE = os.getenv("TTS_EDGE_HEDGE", "true").strip().lower() in ("1", "true", "yes", "on")
+_kokoro_lock = threading.Lock()   # one synthesis at a time: boot warm-up, pre-rendering and live speech share the model
+_RE_DEVANAGARI = re.compile(r"[\u0900-\u097F]")
+_PARTIAL = ".partial"             # marks a cache folder whose clips are still being written
+
+
+def _kokoro_for(text: str) -> bool:
+    """Kokoro speaks this text? (It has no Hindi voice loaded; Devanagari always goes to Edge.)"""
+    return TTS_ENGINE != "edge" and KOKORO_AVAILABLE and not _RE_DEVANAGARI.search(text)
+
+
+def _voice_key(text: str) -> str:
+    return KOKORO_VOICE if _kokoro_for(text) else _resolve_voice_for_text(text, VOICE)
+
+
+def _cached_clips(cache_path: str) -> list:
+    """Clips of a finished synthesis, in order. A folder left half-written (speech was cut off
+    mid-synthesis) is emptied instead: replaying it would silently drop the end of the sentence
+    every time that text came up again."""
+    try:
+        names = os.listdir(cache_path)
+    except OSError:
+        return []
+    if _PARTIAL in names:
+        for n in names:
+            try:
+                os.remove(os.path.join(cache_path, n))
+            except OSError:
+                pass
+        return []
+    return [os.path.join(cache_path, n) for n in sorted(names) if n.endswith((".wav", ".mp3"))]
+
+
+def _begin_cache(cache_path: str):
+    os.makedirs(cache_path, exist_ok=True)
+    open(os.path.join(cache_path, _PARTIAL), "w").close()
+
+
+def _finish_cache(cache_path: str):
+    try:
+        os.remove(os.path.join(cache_path, _PARTIAL))
+    except OSError:
+        pass
+
+
+def _kokoro_clips(text: str, cache_path: str, index: int) -> list:
+    """Blocking Kokoro synthesis of one chunk into cache_path. Run it in a worker thread."""
+    pipeline = _get_kokoro_pipeline()
+    if pipeline is None:
+        raise RuntimeError("Kokoro pipeline unavailable")
+    paths = []
+    with _kokoro_lock:
+        for j, (_gs, _ps, audio) in enumerate(pipeline(text, voice=KOKORO_VOICE, speed=KOKORO_SPEED)):
+            if _stop_flag.is_set():
+                break
+            if audio is not None:
+                path = os.path.join(cache_path, f"{index:03d}_{j:03d}.wav")
+                sf.write(path, audio, 24000)
+                paths.append(path)
+    return paths
+
+
+async def _edge_clip(text: str, path: str) -> bool:
+    voice = _resolve_voice_for_text(text, VOICE)
+    for attempt in range(3):
+        try:
+            await edge_tts.Communicate(text, voice, rate=RATE, pitch=PITCH).save(path)
+            if os.path.exists(path) and os.path.getsize(path) >= 100:
+                return True
+        except Exception as e:
+            if attempt == 2:
+                print(f"[Voice Error] Edge TTS failed ({voice}): {e}")
+            await asyncio.sleep(0.2)
+    return False
+
+
+async def _edge_clip_hedged(text: str, path: str) -> bool:
+    """
+    The opening clip of a reply, asked for twice at once; whichever answer lands first is used.
+
+    Each Edge request opens its own connection and usually takes ~1.1 s, but one in four takes
+    1.6-2.5 s. That slow tail is the silence you notice, and a second request is the cheap way
+    to dodge it. Only the first clip of an utterance does this: later ones are synthesised
+    while he is already talking, where a slow answer costs nothing.
+    """
+    parts = {}
+    for tag in ("a", "b"):
+        part = f"{path}.{tag}.part"
+        parts[asyncio.create_task(_edge_clip(text, part))] = part
+    pending, winner = set(parts), None
+    while pending and winner is None:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled() and task.exception() is None and task.result():
+                winner = parts[task]
+                break
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    ok = False
+    if winner:
+        try:
+            os.replace(winner, path)
+            ok = True
+        except OSError:
+            pass
+    for part in parts.values():
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    return ok
+
+
+async def _synthesize_chunk(text: str, cache_path: str, index: int, emit, opening: bool = False) -> bool:
+    """
+    Turn one chunk of text into audio clip(s) in cache_path and hand each to emit(path).
+
+    Kokoro runs in a worker thread. It used to run on the event loop itself, which froze the
+    player for the whole synthesis: nothing could start playing, and "stop" or "pause" went
+    unnoticed, until the model came back.
+    """
+    if _kokoro_for(text):
+        try:
+            for path in await asyncio.to_thread(_kokoro_clips, text, cache_path, index):
+                await emit(path)
+            return True
+        except Exception as e:
+            print(f"[Voice Error] Kokoro failed, falling back to Edge TTS: {e}")
+    path = os.path.join(cache_path, f"{index:03d}.mp3")
+    if await (_edge_clip_hedged(text, path) if opening and EDGE_HEDGE else _edge_clip(text, path)):
+        await emit(path)
+        return True
+    return False
+
+
+def _split_for_speech(text: str) -> list:
+    chunks = [c.strip() for c in re.split(r'(?<=[.!?\n])\s+', text) if c.strip()] or [text]
+    chunks[0:1] = _split_first_clause(chunks[0])  # get the first audio out sooner
+    return chunks
+
+
+async def _produce_clips(text: str, emit):
+    """Synthesise `text` sentence by sentence, emitting each clip as soon as it exists."""
+    cache_path = _stream_cache_dir(_voice_key(text), text)
+    cached = _cached_clips(cache_path)
+    if cached:
+        for path in cached:
+            if _stop_flag.is_set():
+                break
+            await emit(path)
+        return
+    _begin_cache(cache_path)
+    complete = True
+    for i, chunk in enumerate(_split_for_speech(text)):
+        if _stop_flag.is_set():
+            complete = False
+            break
+        complete = await _synthesize_chunk(chunk, cache_path, i, emit, opening=(i == 0)) and complete
+    if complete and not _stop_flag.is_set():
+        _finish_cache(cache_path)
+
+
+def prepare(text: str) -> bool:
+    """
+    Synthesise `text` ahead of time so a later speak(text) starts instantly (used for the
+    first-wake briefing, which is known minutes before it is spoken). Plays nothing.
+    """
+    clean = _sanitize_for_tts(text or "")
+    if not clean:
+        return False
+
+    async def _quiet(_path):
+        return None
+
+    try:
+        asyncio.run(_produce_clips(clean, _quiet))
+        return True
+    except Exception as e:
+        print(f"[Voice Engine] Could not pre-render speech: {e}")
+        return False
+
+
+def prune_audio_cache(max_age_days: float = 10.0) -> int:
+    """Every sentence Alfred has ever said is kept as audio; drop the ones not made recently."""
+    cutoff = time.time() - max_age_days * 86400
+    removed = 0
+    try:
+        entries = list(os.scandir(AUDIO_CACHE_DIR))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_dir() or entry.stat().st_mtime > cutoff:
+                continue
+            for f in os.scandir(entry.path):
+                os.remove(f.path)
+            os.rmdir(entry.path)
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        print(f"[Voice Engine] Cleared {removed} old audio cache entries.")
+    return removed
+
+
+def _split_first_clause(text: str) -> list:
+    if len(text) < FIRST_CLAUSE_MIN_TEXT:
+        return [text]
+    for m in _RE_FIRST_CLAUSE.finditer(text):
+        head, tail = text[: m.end()].strip(), text[m.end():].strip()
+        if 8 <= len(head) <= 60 and len(head.split()) >= 2 and len(tail) >= 12:
+            return [head, tail]
+        if m.start() > 60:
+            break
+    # No punctuation early on: a long opening sentence would still take 2-3 s to synthesise.
+    # Break before a conjunction instead, where a speaker would breathe anyway.
+    if len(text) >= 64:
+        for m in _RE_CLAUSE_WORD.finditer(text):
+            if m.start() > 60:
+                break
+            head, tail = text[: m.start()].strip(), text[m.start():].strip()
+            if len(head) >= 12 and len(tail) >= 20:
+                return [head, tail]
+    return [text]
+
+
+# Lines Alfred says often enough that they should never wait on synthesis
+WARM_PHRASES = ("One moment, {h}.", "Certainly, {h}.", "Of course, {h}.", "Right away, {h}.", "Very good, {h}.")
+
+# What he says when you call his name. Kept to a word or two: it is spoken before he starts
+# listening, so every extra word is time you spend waiting to give your command.
+WAKE_ACKS = {
+    "alfred": ("Sir?", "Yes, sir?", "At your service, sir."),
+    "jarvis": ("Sir?", "Yes, sir?", "At your service, sir.", "For you, sir, always."),
+    "friday": ("Yeah, boss?", "I'm here, boss.", "What do you need, boss?"),
+}
+
+
+def wake_ack(persona_name: str) -> str:
+    import random
+    return random.choice(WAKE_ACKS.get((persona_name or "").lower(), WAKE_ACKS["alfred"]))
+
+
+def _stream_cache_dir(voice_key: str, text: str) -> str:
+    import hashlib
+    return os.path.join(AUDIO_CACHE_DIR, hashlib.md5(f"{voice_key}_{RATE}_{PITCH}_{text}".encode("utf-8")).hexdigest())
+
+
+def warm_phrase_cache(honorifics=("sir", "boss"), persona_name: str = "alfred"):
+    """Pre-render the lines said most often (fillers and the wake acknowledgement) in the active
+    voice, with whichever engine is in use, so they play the instant they are needed.
+    Run in a background thread at boot."""
+    prune_audio_cache()
+    texts = [t.format(h=h) for h in honorifics for t in WARM_PHRASES]
+    texts += list(WAKE_ACKS.get((persona_name or "").lower(), WAKE_ACKS["alfred"]))
+    made = 0
+    for text in texts:
+        clean = _sanitize_for_tts(text)
+        if _cached_clips(_stream_cache_dir(_voice_key(clean), clean)):
+            continue
+        if is_speaking():
+            break  # he's needed now; the rest are rendered the first time they're said
+        if prepare(clean):
+            made += 1
+    if made:
+        print(f"[Voice Engine] Pre-rendered {made} common phrases.")
 
 # ── Interrupt & Pause System ──
 _stop_flag = threading.Event()
@@ -140,62 +434,14 @@ def _sanitize_for_tts(text: str) -> str:
 
 async def _speak_async(text: str):
     """Generate speech using Edge TTS and play it (interruptible)."""
-    import re
-    chunks = [c.strip() for c in re.split(r'(?<=[.!?\n])\s+', text) if c.strip()]
-    if not chunks:
-        chunks = [text]
-        
     mci = ctypes.windll.winmm.mciSendStringW
     queue = asyncio.Queue()
-    
+
     async def producer():
-        import hashlib
-        v_key = KOKORO_VOICE if KOKORO_AVAILABLE else VOICE
-        text_hash = hashlib.md5(f"{v_key}_{RATE}_{PITCH}_{text}".encode('utf-8')).hexdigest()
-        cache_path = os.path.join(AUDIO_CACHE_DIR, text_hash)
-        os.makedirs(cache_path, exist_ok=True)
-        
-        cached_files = sorted([f for f in os.listdir(cache_path) if f.endswith('.wav') or f.endswith('.mp3')])
-        if len(cached_files) > 0:
-            for f in cached_files:
-                if _stop_flag.is_set(): break
-                await queue.put(os.path.join(cache_path, f))
-            await queue.put(None)
-            return
-
-        pipeline = _get_kokoro_pipeline() if KOKORO_AVAILABLE else None
-        if pipeline is not None:
-            try:
-                for i, chunk in enumerate(chunks):
-                    if _stop_flag.is_set(): break
-                    # Pass the pre-split sentence chunk to Kokoro so it yields audio immediately
-                    generator = pipeline(chunk, voice=KOKORO_VOICE, speed=0.9)
-                    for j, (gs, ps, audio) in enumerate(generator):
-                        if _stop_flag.is_set(): break
-                        if audio is not None:
-                            tmp_path = os.path.join(cache_path, f"{i:03d}_{j:03d}.wav")
-                            sf.write(tmp_path, audio, 24000)
-                            await queue.put(tmp_path)
-                await queue.put(None)
-                return
-            except Exception as e:
-                print(f"[Voice Error] Kokoro failed, falling back to Edge TTS: {e}")
-
-        # Edge TTS (supports Indian English, Hinglish, and Hindi)
-        for i, chunk in enumerate(chunks):
-            if _stop_flag.is_set(): break
-            chunk_voice = _resolve_voice_for_text(chunk, VOICE)
-            tmp_path = os.path.join(cache_path, f"{i:03d}.mp3")
-            for attempt in range(3):
-                try:
-                    await edge_tts.Communicate(chunk, chunk_voice, rate=RATE, pitch=PITCH).save(tmp_path)
-                    if os.path.exists(tmp_path) and os.path.getsize(tmp_path) >= 100:
-                        await queue.put(tmp_path)
-                        break
-                except Exception as e:
-                    if attempt == 2: print(f"[Voice Error] Edge TTS failed on chunk {i} ({chunk_voice}): {e}")
-                    await asyncio.sleep(0.2)
-        await queue.put(None) # Signal EOF
+        try:
+            await _produce_clips(text, queue.put)
+        finally:
+            await queue.put(None)  # always release the player, even if synthesis blew up
 
     async def consumer():
         import ctypes
@@ -259,8 +505,7 @@ def speak(text: str):
         _stop_flag.clear()
         _pause_flag.clear()
         clean_text = _sanitize_for_tts(text)
-        global _last_spoken_text
-        _last_spoken_text = clean_text
+        _note_spoken(clean_text)
         try:
             print(f"[Voice] Speaking ({VOICE}): {clean_text[:80]}...")
         except Exception:
@@ -323,11 +568,10 @@ def speak_streamed(sentence_queue: thread_queue.Queue, first_chunk: str = None):
     try:
         _stop_flag.clear()
         _pause_flag.clear()
-        global _last_spoken_text
         # Track the first chunk immediately so is_self_echo() can detect
         # speaker audio leaking into the mic during streamed LLM responses
         if first_chunk:
-            _last_spoken_text = first_chunk
+            _note_spoken(first_chunk)
         try:
             import barge_in_engine
             barge_in_engine.start_monitoring()
@@ -351,87 +595,67 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
     
     mci = ctypes.windll.winmm.mciSendStringW
     audio_queue = asyncio.Queue()  # internal queue of audio file paths
+    clip_text = {}                 # clip path -> the sentence it speaks, for the on-screen caption
+    shown = [None]
+
+    def show_caption(path):
+        """The screen shows the sentence being spoken, switching as each one starts playing
+        (the model finishes writing long before he finishes talking)."""
+        text = clip_text.get(path)
+        if not text or text == shown[0]:
+            return
+        shown[0] = text
+        try:
+            import shared
+            shared.push_caption(text)
+        except Exception:
+            pass
     
     async def producer():
         """Pull sentences from the thread queue, generate TTS, push audio paths."""
         chunk = first_chunk
         chunk_index = 0
-        
+        held_tail = None  # rest of the first sentence, spoken right after its opening clause
+
         while chunk is not None:
             if _stop_flag.is_set():
                 break
-            
+
             clean = _sanitize_for_tts(chunk)
+            if chunk_index == 0:
+                parts = _split_first_clause(clean)
+                if len(parts) == 2:
+                    clean, held_tail = parts
             if not clean.strip():
                 # Get next sentence
                 chunk = await asyncio.to_thread(sentence_queue.get)
                 continue
             
-            # Resolve voice for this specific chunk (handles Hindi/Devanagari switching mid-stream)
-            chunk_voice = _resolve_voice_for_text(clean, VOICE)
-            v_key = KOKORO_VOICE if (KOKORO_AVAILABLE and not re.search(r'[\u0900-\u097F]', clean)) else chunk_voice
-            text_hash = hashlib.md5(f"{v_key}_{RATE}_{PITCH}_{clean}".encode('utf-8')).hexdigest()
-            cache_path = os.path.join(AUDIO_CACHE_DIR, text_hash)
-            os.makedirs(cache_path, exist_ok=True)
-            
-            cached_files = sorted([f for f in os.listdir(cache_path) if f.endswith('.wav') or f.endswith('.mp3')])
-            
+            # One cache folder per sentence (Hindi sentences resolve to their own voice)
+            cache_path = _stream_cache_dir(_voice_key(clean), clean)
+            async def emit(path, _text=clean):
+                clip_text[path] = _text
+                await audio_queue.put(path)
+
+            cached_files = _cached_clips(cache_path)
             if cached_files:
-                # Cache hit — push all cached audio files immediately
                 for f in cached_files:
                     if _stop_flag.is_set(): break
-                    await audio_queue.put(os.path.join(cache_path, f))
-            elif KOKORO_AVAILABLE and not re.search(r'[\u0900-\u097F]', clean):
-                pipeline = _get_kokoro_pipeline()
-                if pipeline is not None:
-                    try:
-                        import soundfile as sf
-                        generator = pipeline(clean, voice=KOKORO_VOICE, speed=0.9)
-                        for j, (gs, ps, audio) in enumerate(generator):
-                            if _stop_flag.is_set(): break
-                            if audio is not None:
-                                tmp_path = os.path.join(cache_path, f"000_{j:03d}.wav")
-                                sf.write(tmp_path, audio, 24000)
-                                await audio_queue.put(tmp_path)
-                    except Exception as e:
-                        print(f"[Voice Streaming] Kokoro failed on chunk {chunk_index}, trying Edge: {e}")
-                        # Fallback to Edge for this chunk
-                        tmp_path = os.path.join(cache_path, f"000.mp3")
-                        try:
-                            await edge_tts.Communicate(clean, chunk_voice, rate=RATE, pitch=PITCH).save(tmp_path)
-                            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) >= 100:
-                                await audio_queue.put(tmp_path)
-                        except Exception as e2:
-                            print(f"[Voice Streaming] Edge TTS also failed: {e2}")
-                else:
-                    # Kokoro not available, fallback to Edge
-                    tmp_path = os.path.join(cache_path, f"000.mp3")
-                    try:
-                        await edge_tts.Communicate(clean, chunk_voice, rate=RATE, pitch=PITCH).save(tmp_path)
-                        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) >= 100:
-                            await audio_queue.put(tmp_path)
-                    except Exception as e2:
-                        print(f"[Voice Streaming] Edge TTS failed: {e2}")
+                    await emit(f)
             else:
-                # Edge TTS
-                tmp_path = os.path.join(cache_path, f"000.mp3")
-                for attempt in range(3):
-                    try:
-                        await edge_tts.Communicate(clean, chunk_voice, rate=RATE, pitch=PITCH).save(tmp_path)
-                        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) >= 100:
-                            await audio_queue.put(tmp_path)
-                            break
-                    except Exception as e:
-                        if attempt == 2: print(f"[Voice Streaming] Edge TTS failed on chunk {chunk_index} ({chunk_voice}): {e}")
-                        await asyncio.sleep(0.2)
-            
+                _begin_cache(cache_path)
+                if await _synthesize_chunk(clean, cache_path, 0, emit, opening=(chunk_index == 0)) and not _stop_flag.is_set():
+                    _finish_cache(cache_path)
+
             chunk_index += 1
+            if held_tail:
+                chunk, held_tail = held_tail, None
+                continue
             # Get next sentence from the thread-safe queue (blocking, wrapped for async)
             chunk = await asyncio.to_thread(sentence_queue.get)
             # Keep _last_spoken_text current so is_self_echo detects the latest sentence
             if chunk is not None:
-                global _last_spoken_text
-                _last_spoken_text = chunk
+                _note_spoken(chunk)
         
         await audio_queue.put(None)  # Signal EOF to consumer
     
@@ -467,6 +691,7 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
             mci('play alfred_audio', None, 0, 0)
             _notify_playback(tmp_path)
             _is_speaking.set()
+            show_caption(tmp_path)
             
             buf = ctypes.create_unicode_buffer(128)
             while not _stop_flag.is_set():
@@ -509,41 +734,57 @@ def get_last_spoken_text() -> str:
     """Returns the text Alfred last spoke."""
     return _last_spoken_text
 
+_recent_spoken = deque(maxlen=4)  # last few sentences, since Whisper may catch an earlier one
+_ECHO_STOPWORDS = frozenset(
+    "a an the i you he she it we they me my your our is are was were be been am do does did to of in on at "
+    "for with and or but so if then that this these those there here what which who how sir boss just now "
+    "yes no ok okay please can could would will shall".split()
+)
+
+
+def _note_spoken(text: str):
+    global _last_spoken_text
+    _last_spoken_text = text
+    _recent_spoken.append(text)
+
+
+def _echo_words(text: str) -> list:
+    return re.sub(r"[^\w\s]", " ", text.lower()).split()
+
+
 def is_self_echo(text: str) -> bool:
     """
-    Determines if an incoming transcribed text matches Alfred's recent speech output.
-    Prevents acoustic feedback loops where the microphone hears computer speakers.
-    Checks within the last 8 seconds for substring match or high word overlap.
+    True when a transcript is Alfred's own voice picked up by the microphone.
+
+    While he is talking (and for 1.5 s after), the mic really is full of his voice, so a
+    broad rule applies: whole-word containment or half the words shared. After that,
+    only a faithful replay counts (a run of 3+ of his words in order, or nearly all the
+    meaningful words). The old broad rule ran for 8 s and swallowed real replies:
+    "yes book it" after "Shall I book it for you?", or "no" (it matched inside "know").
     """
     if not text or not text.strip():
         return False
-    # If more than 8 seconds have passed since speech ended, unlikely to be echo
-    if time.time() - _last_spoken_time > 8.0:
+    speaking = _is_speaking.is_set()
+    since = time.time() - _last_spoken_time
+    if not speaking and since > 8.0:
         return False
-    
-    clean_in = re.sub(r'[^\w\s]', '', text.lower()).strip()
-    clean_spoken = re.sub(r'[^\w\s]', '', _last_spoken_text.lower()).strip()
-    
-    if not clean_in or not clean_spoken:
+    w_in = _echo_words(text)
+    w_sp = _echo_words(" ".join(_recent_spoken) or _last_spoken_text)
+    if not w_in or not w_sp:
         return False
-        
-    # 1. Exact match or substring containment
-    if clean_in in clean_spoken or clean_spoken in clean_in:
+    padded_in, padded_sp = f" {' '.join(w_in)} ", f" {' '.join(w_sp)} "
+    spoken_set = set(w_sp)
+
+    if speaking or since < 1.5:
+        if padded_in in padded_sp:
+            return True
+        return len(w_in) >= 2 and sum(w in spoken_set for w in w_in) / len(w_in) >= 0.5
+
+    if len(w_in) >= 3 and padded_in in padded_sp:
         return True
-        
-    # 2. Word overlap / Jaccard similarity
-    words_in = set(clean_in.split())
-    words_spoken = set(clean_spoken.split())
-    if not words_in:
-        return False
-        
-    overlap = len(words_in.intersection(words_spoken))
-    ratio = overlap / len(words_in)
-    # If 50%+ of words in user_input were just spoken by Alfred, it is self-echo
-    if len(words_in) >= 2 and ratio >= 0.50:
-        return True
-        
-    return False
+    content = [w for w in w_in if w not in _ECHO_STOPWORDS]
+    return len(content) >= 4 and sum(w in spoken_set for w in content) / len(content) >= 0.8
+
 
 def pause_speaking():
     """Pause Alfred's speech (can be resumed)."""

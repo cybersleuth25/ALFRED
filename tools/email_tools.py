@@ -135,6 +135,52 @@ def get_unread_emails(max_count: int = 5) -> str:
         return f"Error reading emails: {e}"
 
 
+def list_unread(max_count: int = 10) -> list:
+    """
+    Structured unread mail (for proactive_engine, not for speaking):
+    [{"uid", "subject", "sender", "snippet"}], newest first. Uses BODY.PEEK so nothing is marked read.
+    Returns [] when email isn't configured or the server can't be reached.
+    """
+    mail = _get_imap_connection()
+    if not mail:
+        return []
+    out = []
+    try:
+        mail.select("INBOX", readonly=True)
+        status, data = mail.uid("search", None, "UNSEEN")
+        if status != "OK" or not data or not data[0]:
+            return []
+        uids = data[0].split()[-max_count:][::-1]
+        for uid in uids:
+            res, msg_data = mail.uid("fetch", uid, "(BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.400>)")
+            if res != "OK":
+                continue
+            header, body = None, ""
+            for part in msg_data:
+                if isinstance(part, tuple):
+                    if b"HEADER" in part[0]:
+                        header = email.message_from_bytes(part[1])
+                    elif b"TEXT" in part[0]:
+                        body = part[1].decode("utf-8", errors="ignore")
+            if header is None:
+                continue
+            snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:200]
+            out.append({
+                "uid": uid.decode() if isinstance(uid, bytes) else str(uid),
+                "subject": _clean_header(header.get("Subject", "(No Subject)")),
+                "sender": _clean_header(header.get("From", "Unknown sender")),
+                "snippet": snippet,
+            })
+    except Exception as e:
+        print(f"[Email Tool] list_unread failed: {e}")
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+    return out
+
+
 def triage_inbox(max_count: int = 10) -> str:
     """
     Classifies recent unread emails into 3 categories:

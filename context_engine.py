@@ -46,6 +46,10 @@ STUCK_THRESHOLD = int(os.getenv("CONTEXT_STUCK_THRESHOLD", "600"))
 BREAK_THRESHOLD = int(os.getenv("CONTEXT_BREAK_THRESHOLD", "5400"))
 AWAY_THRESHOLD = int(os.getenv("CONTEXT_AWAY_THRESHOLD", "120"))
 RETURN_GREETING_THRESHOLD = 300  # 5 minutes away before welcome-back message
+# "Away" needs both kinds of evidence to agree: nobody on camera for this long...
+FACE_GRACE_SECONDS = int(os.getenv("CONTEXT_FACE_GRACE", "60"))
+# ...and no key press or mouse movement for this long.
+INPUT_GRACE_SECONDS = int(os.getenv("CONTEXT_INPUT_GRACE", "90"))
 
 USER_NAME = os.getenv("ALFRED_USER_NAME", "User")
 
@@ -250,13 +254,47 @@ def _detect_presence() -> str:
         if frame is None:
             return "unknown"
 
-        # Use the face_present flag that security_engine already maintains
-        if shared.face_present:
+        # This used to read one flag from one camera frame, sampled every 30 s: look down at the
+        # wrong moment and you had "left"; look up five minutes later and you had "returned",
+        # without moving. Now you are away only when the camera has seen nobody for a minute
+        # AND the keyboard and mouse have been idle too.
+        idle = _input_idle_seconds()
+        if idle is not None and idle < INPUT_GRACE_SECONDS:
             return "present"
-        else:
-            return "away"
+        last_seen = getattr(shared, "face_last_seen", 0.0)
+        if last_seen and time.time() - last_seen < FACE_GRACE_SECONDS:
+            return "present"
+        if not last_seen and shared.face_present:
+            return "present"
+        return "away"
     except Exception:
         return "unknown"
+
+
+def _input_idle_seconds():
+    """Seconds since the last key press or mouse movement (Windows), or None if unknown."""
+    try:
+        import ctypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        millis = (ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
+        return millis / 1000.0
+    except Exception:
+        return None
+
+
+def _last_sign_of_presence(now: float) -> float:
+    """When you were last known to be here: the later of the last face sighting and the last input."""
+    seen = getattr(shared, "face_last_seen", 0.0) or 0.0
+    idle = _input_idle_seconds()
+    typed = now - idle if idle is not None else 0.0
+    return max(seen, typed)
 
 
 def _get_screen_hash() -> str:
@@ -381,14 +419,21 @@ def _context_loop():
             presence = _detect_presence()
             old_presence = shared.context_presence
 
+            if presence == "unknown" and _user_was_away:
+                # The camera went dark (muted, or in use elsewhere) while you were marked away.
+                # Whatever happens next can't be called a return: forget the absence.
+                _user_was_away = False
+                shared.context_away_since = 0
+
             if presence != "unknown":
                 shared.context_presence = presence
 
                 # User just went away
                 if presence == "away" and old_presence == "present":
                     _user_was_away = True
-                    _away_start_time = now
-                    shared.context_away_since = now
+                    # Counted from the last real sign of you, not from when the 30 s scan noticed
+                    _away_start_time = _last_sign_of_presence(now) or now
+                    shared.context_away_since = _away_start_time
                     _away_pause_spoken = False
 
                 # User is still away — check thresholds

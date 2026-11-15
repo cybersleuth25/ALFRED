@@ -66,9 +66,13 @@ Alfred_Workspace/incidents/
 # Personal / generated Alfred workspace data
 Alfred_Workspace/briefing_cache.json
 Alfred_Workspace/debriefs/
+Alfred_Workspace/digests.sqlite
 Alfred_Workspace/locate_results/
 Alfred_Workspace/library_index.sqlite
 Alfred_Workspace/always_allowed.json
 
 # Runtime persona selection (changes whenever you switch persona)
 models/personas/active_persona.txt
+
+# Face data of people Alfred has been introduced to
+Alfred_Workspace/people/
