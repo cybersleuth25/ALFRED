@@ -79,3 +79,8 @@ Alfred_Workspace/people/
 Alfred_Workspace/app_index.json
 Alfred_Workspace/undo/
 Alfred_Workspace/jobs/
+
+# The app: built by build_app.bat, and what the window remembers
+JARVIS.exe
+Alfred_Workspace/app_window*.json
+Alfred_Workspace/app_storage*/

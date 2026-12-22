@@ -18,6 +18,9 @@ if __name__ == '__main__':
         import ctypes
         _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         _instance_mutex = _k32.CreateMutexW(None, False, "Local\\AlfredBackend")
+        if ctypes.get_last_error() == 183 and os.getenv("ALFRED_APP_WINDOW") == "true":
+            print("[System] Alfred is already running.")
+            sys.exit(3)
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             print("[System] Alfred is already running; opening it instead of starting a second copy.")
             import webbrowser
@@ -1145,6 +1148,64 @@ async def api_speech_resume():
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+def _shut_down_everything():
+    """Everything that was started along with the server, then the server itself."""
+    threading.Timer(5.0, lambda: os._exit(0)).start()       # whatever hangs below, he still goes off
+    time.sleep(0.2)                                         # let the reply to this request out first
+    print("[System] Shutting down: the app was closed.")
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as e:
+            print(f"[System] While shutting down ({name}): {e}")
+
+    def voice():
+        if "voice_engine" in sys.modules:
+            sys.modules["voice_engine"].stop_speaking()
+
+    def jobs():
+        from tools import terminal_tools
+        for job in terminal_tools.running_jobs():
+            terminal_tools.background_jobs("stop", job.number)
+
+    def notch():
+        for p in psutil.process_iter(["name"]):
+            if (p.info["name"] or "").lower().startswith("python"):
+                try:
+                    if any(os.path.normcase(a) == os.path.normcase(os.path.join(_ROOT, "desktop_island.py")) for a in p.cmdline()) or (
+                            "desktop_island.py" in p.cmdline() and os.path.normcase(p.cwd()) == os.path.normcase(_ROOT)):
+                        p.kill()
+                except psutil.Error:
+                    pass
+
+    def camera():
+        engine = sys.modules.get("security_engine")
+        if engine:
+            engine._running = False
+            if engine._daemon_thread:
+                engine._daemon_thread.join(timeout=2.5)
+
+    for name, fn in (("voice", voice), ("terminal jobs", jobs), ("notch", notch), ("camera", camera)):
+        step(name, fn)
+    sys.stdout.flush()
+    os._exit(0)
+
+
+@app.get('/api/shutdown')
+async def api_shutdown_preview():
+    """What closing him now would interrupt."""
+    from tools import terminal_tools
+    return JSONResponse({"jobs": [j.purpose or j.command[:90] for j in terminal_tools.running_jobs()]})
+
+
+@app.post('/api/shutdown')
+async def api_shutdown():
+    """Turns JARVIS off completely. The app window calls this when it is closed."""
+    threading.Thread(target=_shut_down_everything, name="shutdown").start()
+    return JSONResponse({"success": True})
+
+
 _island_process = None
 
 @app.post('/api/island/launch')
@@ -1158,6 +1219,9 @@ async def api_island_launch():
     venv_py = os.path.join(root, "venv", "Scripts", "pythonw.exe")
     python = venv_py if os.path.exists(venv_py) else sys.executable
     _island_process = subprocess.Popen([python, os.path.join(root, "desktop_island.py")], cwd=root)
+    if os.getenv("ALFRED_APP_WINDOW") == "true":
+        import jarvis_app
+        jarvis_app.tie_to_this_process(_island_process)     # so it goes with him even if he crashes
     return JSONResponse({"status": "launched"})
 
 @app.get('/api/approval')
@@ -1612,6 +1676,11 @@ if __name__ == '__main__':
         except Exception:
             time.sleep(0.5)
     
+    if os.getenv("ALFRED_APP_WINDOW") == "true":
+        # jarvis_app.py has a window of its own and stops this process when it is closed
+        while True:
+            time.sleep(3600)
+
     # Try Microsoft Edge first (pre-installed on Windows), then Chrome
     browser_paths = [
         shutil.which('msedge') or r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',

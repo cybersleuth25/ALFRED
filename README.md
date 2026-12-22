@@ -221,6 +221,14 @@ npm --prefix frontend run build
 
 ## 💻 Running Alfred
 
+### The app (Windows)
+```powershell
+.\build_app.bat --install        # once: builds JARVIS.exe and adds it to the Start menu and Desktop
+```
+Open **JARVIS** like any other app. Closing its window turns everything off: server, microphone, camera, notch and
+background terminal jobs (he asks first if one is still running). Minimise it to keep him listening. Changes to the code
+don't need a rebuild; the exe only starts `jarvis_app.py`. If he won't start, see `logs/app.log` and `logs/console.log`.
+
 ### Option 1: Full System (Backend + Background Daemons + Voice)
 ```powershell
 python web\app.py
@@ -246,8 +254,9 @@ Open **`http://localhost:5173`** in your browser.
 ```
 Uses the running backend on `:8000`, or starts it if needed. Requires `pywebview` (in `requirements.txt`).
 
-### Option 4: Silent Windows Boot Launcher
-Add a shortcut of [`start_alfred.bat`](file:///c:/VS%20Code/JARVIS/start_alfred.bat) to `shell:startup` for automatic silent boot with Windows.
+### Option 4: Start with Windows
+Run `install_startup.ps1` once, or add a shortcut of `start_alfred.vbs` to `shell:startup`. The app then starts minimised
+in the taskbar, already listening; closing its window still turns everything off.
 
 ---
 
