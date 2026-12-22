@@ -1175,19 +1175,29 @@ async def api_approval_forget():
 
 @app.post('/api/approval')
 async def api_approval_decide(req: Request):
-    """Allow or deny the pending risky tool call."""
-    from tools import core_tools
+    """Allow or deny the pending risky tool call. Allowing it also finishes the job it was part of."""
+    import laptop_commands, llm_engine, persona_engine
     data = await req.json()
     decision = data.get("decision")
     if decision not in ("confirm", "cancel", "always"):
         return JSONResponse({"error": "decision must be 'confirm', 'cancel' or 'always'"}, status_code=400)
-    if decision == "always":
-        result = await asyncio.to_thread(core_tools.allow_pending_always)
-    else:
-        result = await asyncio.to_thread(core_tools.handle_confirmation_reply, decision)
+    if decision != "cancel":
+        shared.push_state("processing")
+    try:
+        result = await asyncio.to_thread(llm_engine.settle_approval, decision)
+    finally:
+        if decision != "cancel":
+            shared.push_state("listening" if shared.alfred_awake else "idle")
     if result is None:
         return JSONResponse({"error": "Nothing pending"}, status_code=409)
-    shared.push_log(str(result), author="System")
+    if decision == "cancel":
+        shared.push_log(str(result), author="System")
+    else:
+        # The outcome used to go into the log and nowhere else. Spoken on its own thread: the card
+        # shouldn't wait for him to finish talking.
+        said = laptop_commands._spoken(result)
+        said = said if len(said) <= 420 else said[:400].rsplit(" ", 1)[0] + "..."
+        threading.Thread(target=shared.safe_speak, args=(said, persona_engine.get_active_persona().display_name), daemon=True).start()
     return JSONResponse({"success": True, "result": str(result)})
 
 @app.get('/api/speech/status')

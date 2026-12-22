@@ -146,10 +146,8 @@ def _parse(data):
 
 
 def _run_decision(decision, action_id):
-    if decision == "always":
-        return core_tools.allow_pending_always(expected_id=action_id)
-    word = "confirm" if decision == "allow" else "cancel"
-    return core_tools.handle_confirmation_reply(word, expected_id=action_id)
+    import llm_engine
+    return llm_engine.settle_approval({"always": "always", "allow": "confirm"}.get(decision, "cancel"), expected_id=action_id)
 
 
 async def handle_callback(update, context):

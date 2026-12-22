@@ -7,8 +7,8 @@ def test_launch_application_os_startfile():
     # Mock os.startfile
     with patch('tools.core_tools.os.startfile') as mock_startfile:
         res = launch_application("notepad")
-        assert "Launch signal sent" in res
-        mock_startfile.assert_called_once_with("notepad")
+        assert res == "Opened Notepad."
+        mock_startfile.assert_called_once_with("shell:AppsFolder\\Test.notepad")
 
 def test_play_music_os_startfile():
     # Mock os.startfile, requests.post, requests.get and env keys

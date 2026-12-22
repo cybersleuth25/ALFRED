@@ -5,8 +5,8 @@ import time
 try:
     import pyautogui
     pyautogui.FAILSAFE = True
-    # Add a tiny delay between actions to make them look more natural
-    pyautogui.PAUSE = 0.5
+    # Just enough for the app to keep up. This was half a second after every single action.
+    pyautogui.PAUSE = 0.05
 except ImportError:
     pass # Handled gracefully in functions if missing
 
@@ -23,7 +23,7 @@ def mouse_move_and_click(x: int, y: int, button: str = "left", double_click: boo
     """Moves the mouse to specific coordinates and clicks. button can be 'left' or 'right'."""
     try:
         x, y = int(x), int(y)
-        pyautogui.moveTo(x, y, duration=0.5, tween=pyautogui.easeInOutQuad)
+        pyautogui.moveTo(x, y, duration=0.12, tween=pyautogui.easeInOutQuad)
         if double_click:
             pyautogui.doubleClick(button=button)
             return f"Double-clicked {button} button at ({x}, {y})."
@@ -38,7 +38,9 @@ def mouse_move_and_click(x: int, y: int, button: str = "left", double_click: boo
 def keyboard_type(text: str, press_enter: bool = False) -> str:
     """Types a string of text. Optional: press Enter afterwards."""
     try:
-        pyautogui.write(text, interval=0.05)
+        pyautogui.failSafeCheck()
+        from tools import ui_tools
+        ui_tools.send_text(str(text))
         if press_enter:
             pyautogui.press('enter')
             return f"Typed text and pressed Enter."

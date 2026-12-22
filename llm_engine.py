@@ -19,6 +19,7 @@ if sys.platform == "win32":
         pass
 
 from tools import core_tools
+import laptop_commands
 import memory_engine
 import shared
 import persona_engine
@@ -584,14 +585,37 @@ def generate_response(prompt: str, tts_callback=None, source: str = "text") -> s
         core_tools.begin_user_turn()
         confirmation_reply = core_tools.handle_confirmation_reply(prompt, source=source)
         if confirmation_reply is not None:
-            return _fast_respond(prompt, str(confirmation_reply), t0, tts_callback=tts_callback)
+            return _fast_respond(prompt, laptop_commands._spoken(confirmation_reply), t0, save_memory=False, tts_callback=tts_callback)
         return _generate_response_unlocked(prompt, tts_callback)
+
+
+def settle_approval(decision: str, expected_id=None):
+    """The Allow / Deny / Always buttons (console, notch, Telegram). Allowing also finishes whatever was
+    waiting on it, so this can take a while. Returns what to tell the user, or None if nothing was pending."""
+    if expected_id is None:
+        expected_id = (core_tools.pending_action_info() or {}).get("id")
+        if expected_id is None:
+            return None
+    if decision == "cancel":
+        return core_tools.handle_confirmation_reply("cancel", expected_id=expected_id)
+    with _response_lock:              # not in the middle of another conversation turn
+        core_tools.begin_user_turn()
+        if decision == "always":
+            result = core_tools.allow_pending_always(expected_id=expected_id)
+        else:
+            result = core_tools.handle_confirmation_reply("confirm", expected_id=expected_id)
+        if result is not None:
+            _conversation_history.append({'role': 'user', 'content': '(approved)'})
+            _conversation_history.append({'role': 'assistant', 'content': str(result)[:600]})
+        return result
 
 
 _ACTION_VERBS = (
     r"search|find|look up|look for|check|get|fetch|read|list|summari[sz]e|play|open|launch|close|save|send|"
     r"message|text|tell|email|mail|reply|draft|remind|set|create|make|add|delete|move|rename|copy|block|book|"
-    r"schedule|cancel|turn|switch|start|stop|pause|skip|mute|lock|journal|remember|note|write|let me know|ping"
+    r"schedule|cancel|turn|switch|start|stop|pause|skip|mute|lock|journal|remember|note|write|let me know|ping|"
+    r"run|install|uninstall|update|upgrade|kill|fix|build|test|commit|push|pull|clone|zip|unzip|extract|organi[sz]e|sort|clean|edit|"
+    r"click|type|press|paste|minimi[sz]e|maximi[sz]e|download|deploy|restart|undo|count"
 )
 _RE_MULTI_STEP = [re.compile(p) for p in (
     rf"\b(?:{_ACTION_VERBS})\b.+?\b(?:and|&)\s+(?:then\s+|also\s+)?(?:{_ACTION_VERBS})\b",  # check X and send Y
@@ -666,7 +690,7 @@ _RE_COMPOUND_SPLIT = re.compile(
     r"\s+after that\s+|\s+then\s+|\s+also\s+|\s+and\s+|\s*;\s*|\s*,\s+)")
 _RE_STRONG_JOIN = re.compile(r"\b(?:and then|and also|after that|then|also)\b|;")
 _RE_COMMAND_START = re.compile(
-    r"^(?:open|launch|start|close|quit|play|pause|resume|skip|stop|set|turn|increase|decrease|lower|raise|reduce|mute|unmute|"
+    r"^(?:open|launch|start|close|quit|minimi[sz]e|maximi[sz]e|snap|put|play|pause|resume|skip|stop|set|turn|increase|decrease|lower|raise|reduce|mute|unmute|"
     r"remind me|take a|take the|lock|check|show|tell me|read|search|switch|create|add|delete|dim|brighten|"
     r"what|whats|what's|how|when|who|where|which|do i|did i|is there|are there|is it|will it|am i|have i)\b")
 _BARE_COMMANDS = {"pause", "resume", "skip", "mute", "unmute", "stop", "next", "previous"}
@@ -678,6 +702,7 @@ _RE_FREE_TEXT_COMMAND = re.compile(
 _RE_DEPENDENT_STEP = re.compile(
     r"\b(?:send|share|forward|summari[sz]e|save|email|mail|message|text|whatsapp|block|book|add|note|read|open|play|tell \w+)\s+"
     r"(?:it|that|them|this|those|one|the result|the same)\b|\bif\b|\bwhen it\b|\bonce\b|\bunless\b")
+_RE_PROJECT_STEP = re.compile(r"\b(?:dev |the )?(?:server|tests?|build|script|command|npm|git|pip|terminal|there|inside)\b")
 _RE_POLITE_LEAD = re.compile(r"^(?:(?:hey|ok|okay|please|can you|could you|will you|would you|jarvis|alfred|friday|just|first|now)[, ]+)+")
 _INHERIT_VERBS = ("open", "launch", "start", "close")
 
@@ -691,6 +716,8 @@ def _split_compound(lower: str):
     text = _RE_POLITE_LEAD.sub("", lower.strip())
     if len(text.split()) < 3 or _RE_DEPENDENT_STEP.search(text):
         return None
+    if _RE_PROJECT_STEP.search(text):
+        return None  # "open intazaam in vs code and start the dev server": the second half means that project
     if _RE_KNOWLEDGE.match(text):
         return None  # "who won the world cup and what was the score" is one question, not two searches
     parts = [p.strip(" ,.") for p in _RE_COMPOUND_SPLIT.split(text)]
@@ -1398,20 +1425,66 @@ def _music_text(turn) -> str:
     return _RE_MUSIC_FILLER.sub('', turn.lower).strip()
 
 
+def _route_laptop(turn):
+    """Closing, opening, arranging, finding and checking things on the laptop: done at once, no model."""
+    try:
+        action = laptop_commands.match(turn.lower)
+        if action is None:
+            return None
+        print("[Fast-path] Laptop command")
+        return turn.reply(action(), save_memory=False)
+    except Exception as e:
+        print(f"[Fast-path] Laptop command failed, leaving it to the agent: {e}")
+        return None
+
+
+# Asking for something to be done or looked up, as opposed to chatting about computers
+_RE_PC_REQUEST = re.compile(
+    r"^(?:what|which|why|where|when|how (?:many|much|big|old|long|is|are|come)|is|are|does|do i|did|has|have|can i|show|tell|give|let'?s|go|"
+    r"open|close|run|start|stop|kill|end|install|uninstall|update|upgrade|remove|delete|find|locate|search|look|check|see|read|list|count|compare|"
+    r"make|create|write|add|edit|change|replace|fix|debug|test|build|compile|deploy|commit|push|pull|clone|merge|move|copy|rename|organi[sz]e|sort|clean|clear|"
+    r"free|empty|snap|zip|unzip|extract|compress|convert|download|click|press|type|paste|select|scroll|fill|switch|minimi[sz]e|maximi[sz]e|put|take|turn|set|get|bring|"
+    r"summari[sz]e|explain (?:this|that|the|my)|analy[sz]e|use|try|save|undo|restart|launch|execute|ping|scan|monitor)\b")
+_RE_PC_THEORY = re.compile(r"^(?:what(?:'s| is| are) (?:an? |the difference |the meaning )?[\w ]{1,24}$|what does \w+ (?:mean|stand for)|how (?:do|does|to|can)\b|who (?:made|invented|created)|explain (?!this|that|the|my))")
+
+
+def _route_pc_work(turn):
+    """Real work on the laptop goes straight to the agent with the tools for it. Keyword shortcuts used to
+    get there first: "check for windows updates" read out a district health score."""
+    if not _native_agent_enabled():
+        return None
+    text = _RE_POLITE_LEAD.sub("", turn.lower)
+    import agent_brain
+    if not _RE_PC_REQUEST.match(text) or not agent_brain.is_pc_work(turn.prompt):
+        return None
+    if _RE_PC_THEORY.match(text) and not re.search(r"\b(?:my|this|that)\b", text):
+        return None              # "what is git": a question about the subject, not this laptop
+    if len(text.split()) <= 6 and (_contains_any(*commands.GIT_STATUS_TRIGGERS, 'git status', 'project status', *commands.SECRET_SCAN_TRIGGERS,
+                                                 *commands.WORKSPACE_CLEAN_TRIGGERS)(turn) or _match_screenshot(text)):
+        return None              # one tool settles these already
+    print("[Router] Laptop work, going to the agent.")
+    return _agent_path(turn)
+
+
 def _reply_launch_app(turn, _match):
-    """'open X', including the compound 'open X and play Y'."""
+    """'open X' that the laptop commands didn't recognise, and the compound 'open X and play Y'."""
     rest = turn.lower.split(" ", 1)[1].strip("., ")
     if " and play " in rest:
         app_part, song_part = rest.split(" and play ", 1)
         app_part = app_part.strip()
         song_part = song_part.strip()
         print(f"[Fast-path] Compound command: open '{app_part}' + play '{song_part}'")
-        core_tools.execute_tool("launch_application", {"app_name": app_part})
+        opened = str(core_tools.execute_tool("launch_application", {"app_name": app_part}))
         core_tools.execute_tool("play_music", {"song_query": song_part})
+        if opened.startswith(("Error", "CONFIRMATION")):
+            return turn.reply(f"Playing {song_part}, sir. {laptop_commands._spoken(opened)}")
         return turn.reply(f"Opening {app_part} and playing {song_part} for you, sir.")
     print(f"[Fast-path] Detected app launch: {rest}")
-    core_tools.execute_tool("launch_application", {"app_name": rest})
-    return turn.reply(f"Right away, sir. Opening {rest}.")
+    if _native_agent_enabled() and (len(rest.split()) > 3 or not turn.lower.startswith("open ")):
+        return None      # "start explaining", "open terminal and run the server": not the name of an app
+    opened = str(core_tools.execute_tool("launch_application", {"app_name": rest}))
+    # This used to say "Opening X" whatever happened, even when there was no such app
+    return turn.reply(laptop_commands._spoken(opened))
 
 
 def _play_daily_rotation(turn, log_line: str):
@@ -1639,16 +1712,21 @@ def _hud_toggle(push_name: str, visible: bool, log_name: str, speech: str):
 
 # -- OS and developer controls --
 
+def _match_screenshot(text: str):
+    return re.match(r"^(?:(?:take|grab|capture|get)(?: me)? )?(?:a |another |the )?screen ?shot(?: of (?:my|the|this) screen)?$", text)
+
+
 _OS_FAST_PATHS = {
     'lock my pc': ('lock_pc', {}), 'lock the pc': ('lock_pc', {}), 'lock computer': ('lock_pc', {}), 'lock my computer': ('lock_pc', {}),
     'go to sleep': ('sleep_pc', {}), 'sleep mode': ('sleep_pc', {}), 'put pc to sleep': ('sleep_pc', {}),
-    'take a screenshot': ('take_screenshot', {}), 'screenshot': ('take_screenshot', {}), 'take screenshot': ('take_screenshot', {}),
     'cancel shutdown': ('cancel_shutdown', {}), 'stop shutdown': ('cancel_shutdown', {}),
 }
 _TOGGLE_OFF_WORDS = ['off', 'disable', 'turn off', 'disconnect']
 
 
 def _match_os_control(turn):
+    if _match_screenshot(_RE_POLITE_LEAD.sub("", turn.lower)) or "take a screenshot" in turn.lower:
+        return 'take_screenshot', {}
     for trigger, tool_call in _OS_FAST_PATHS.items():
         if trigger in turn.lower:
             return tool_call
@@ -1725,6 +1803,12 @@ def _reply_brightness(turn, match):
     level = match.group(1)
     print(f"[Fast-path] Set brightness to {level}")
     return turn.reply(f"Right away, sir. {core_tools.execute_tool('set_brightness', {'level': level})}")
+
+
+def _match_radio(name: str):
+    # Any mention used to switch it on: "is my wifi slow" turned the Wi-Fi on
+    pattern = re.compile(rf"\b(?:turn|switch|enable|disable|toggle|disconnect|connect|start|stop)\b.*\b{name}\b|\b{name}\b.*\b(?:on|off|band|chalu|bandh)\b")
+    return lambda turn: pattern.search(turn.lower)
 
 
 def _radio_toggle(tool_name: str, log_name: str):
@@ -1925,8 +2009,8 @@ _FAST_PATH_ROUTES = [
     (_contains_any(*commands.AGENDA_TRIGGERS), _reply_agenda),
     (_contains_any(*commands.EMAIL_INBOX_TRIGGERS), _reply_email_triage),
     (_regex_search(_RE_BRIGHTNESS), _reply_brightness),
-    (_contains_any('wifi', 'wi-fi'), _radio_toggle("toggle_wifi", "WiFi")),
-    (_contains_any('bluetooth'), _radio_toggle("toggle_bluetooth", "Bluetooth")),
+    (_match_radio(r"wi-?fi"), _radio_toggle("toggle_wifi", "WiFi")),
+    (_match_radio("bluetooth"), _radio_toggle("toggle_bluetooth", "Bluetooth")),
     (_regex_search(_RE_CLOSE_TAB), _browser_tab("close_browser_tab", "Close")),
     (_regex_search(_RE_SWITCH_TAB), _browser_tab("switch_browser_tab", "Switch")),
     # OSINT, market and research
@@ -1943,7 +2027,9 @@ _FAST_PATH_ROUTES = [
 
 _ROUTING_STAGES = (
     lambda turn: _run_routes(turn, _PRELUDE_ROUTES),
+    _route_laptop,
     lambda turn: _run_routes(turn, _CALENDAR_ROUTES),
+    _route_pc_work,
     _route_tool_shortcut,
     lambda turn: _run_routes(turn, _FAST_PATH_ROUTES),
 )

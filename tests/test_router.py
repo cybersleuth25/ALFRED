@@ -84,8 +84,7 @@ def test_app_and_music_triggers(mock_router_dependencies):
     """Verify that launching apps and playing music trigger core tools."""
     # Launch app
     resp_app = llm_engine.generate_response("open spotify")
-    assert "Opening spotify" in resp_app
-    mock_router_dependencies["execute_tool"].assert_any_call("launch_application", {"app_name": "spotify"})
+    mock_router_dependencies["execute_tool"].assert_any_call("open_item", {"target": "spotify"})
 
     # Play song
     resp_song = llm_engine.generate_response("play believer")
@@ -94,9 +93,8 @@ def test_app_and_music_triggers(mock_router_dependencies):
 
     # Compound launcher
     resp_compound = llm_engine.generate_response("open notepad and play believer by imagine dragons")
-    assert "Opening notepad" in resp_compound
     assert "playing believer by imagine dragons" in resp_compound.lower()   # two short confirmations now, one per request
-    mock_router_dependencies["execute_tool"].assert_any_call("launch_application", {"app_name": "notepad"})
+    mock_router_dependencies["execute_tool"].assert_any_call("open_item", {"target": "notepad"})
     mock_router_dependencies["execute_tool"].assert_any_call("play_music", {"song_query": "believer by imagine dragons"})
 
 
@@ -185,8 +183,8 @@ FAST_PATH_TOOL_CASES = [
     ("read my journal", [("read_journal", {})]),
     ("close the youtube tab", [("close_browser_tab", {"title": "youtube"})]),
     # App launch / music
-    ("open notepad", [("launch_application", {"app_name": "notepad"})]),
-    ("start meeting", [("launch_application", {"app_name": "meeting"})]),  # 'start ' prefix wins
+    ("open notepad", [("open_item", {"target": "notepad"})]),
+    ("start meeting", [("meeting_notetaker", {"action": "start"})]),
     ("play my favorites", [("play_user_daily_rotation", {})]),
     ("savan barse chalao", [("play_music", {"song_query": "savan barse"})]),
     ("gaana chalao", [("play_user_daily_rotation", {})]),

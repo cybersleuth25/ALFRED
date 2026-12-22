@@ -107,3 +107,19 @@ def setup_test_db(monkeypatch):
     # 4. Re-initialize tables and the FAISS index for the fresh/empty database
     memory_engine.init_db()
     memory_engine._init_faiss()
+
+
+@pytest.fixture(autouse=True)
+def fixed_laptop(monkeypatch, tmp_path):
+    """The same laptop in every test: a few apps installed, a few windows open. Without this, routing
+    would depend on what the person running the tests has open. No window is ever really touched."""
+    from tools import file_tools, pc_tools
+    windows = [pc_tools._Win(9000001, "News - Google Chrome", "chrome", 900001), pc_tools._Win(9000002, "notes.txt - Notepad", "notepad", 900002),
+               pc_tools._Win(9000003, "NetMirror - Brave", "brave", 900003)]
+    apps = {n: f"Test.{n}" for n in ("google chrome", "notepad", "spotify", "visual studio code", "brave", "calculator", "whatsapp", "vlc media player")}
+    monkeypatch.setattr(pc_tools, "list_windows", lambda: list(windows))
+    monkeypatch.setattr(pc_tools, "_running", lambda process: process in {w.process for w in windows})
+    monkeypatch.setattr(pc_tools, "_apps", apps)
+    monkeypatch.setattr(file_tools, "_UNDO_FILE", tmp_path / "undo" / "changes.json")
+    monkeypatch.setattr(file_tools, "_recent", {"at": 0.0, "paths": []})
+    return windows

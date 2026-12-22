@@ -48,8 +48,13 @@ export default function ApprovalCard({ approval, personaLabel, onDecide, onExpir
       <div className="flex items-start gap-4">
         <ShieldCheck size={22} weight="duotone" className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
-          <p className="text-[15px] font-medium text-ink">{personaLabel} wants to go ahead with this</p>
-          <p className="mt-1 break-words text-[14px] leading-relaxed text-ink-2">{approval.summary}</p>
+          <p className="text-[15px] font-medium leading-snug text-ink">
+            {approval.ask ? `${personaLabel} wants to ${approval.ask}` : `${personaLabel} wants to go ahead with this`}
+          </p>
+          {/* Always the exact call as well: the sentence above is a description of it */}
+          <p className={`mt-1 max-h-32 overflow-y-auto break-words leading-relaxed text-ink-2 ${approval.ask ? 'font-mono text-[12px]' : 'text-[14px]'}`}>
+            {approval.summary}
+          </p>
           <p className="mt-1 font-mono text-[12px] text-ink-3">
             {approval.tool}
             {left > 0 && <span className="tnum">, expires in {left}s</span>}

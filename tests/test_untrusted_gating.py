@@ -57,7 +57,7 @@ def test_external_results_are_labelled_as_data(tools):
 
 def test_spoken_confirm_needs_the_owner_in_view(tools, monkeypatch):
     monkeypatch.delenv("ALFRED_VOICE_CONFIRM", raising=False)
-    c.execute_tool("run_terminal_command", {"command": "dir"})
+    c.execute_tool("run_terminal_command", {"command": "del x.txt"})
     # camera running, owner not recognised for a while: someone else (or a video) said "confirm"
     monkeypatch.setattr(shared, "camera_checked_at", time.time())
     monkeypatch.setattr(shared, "owner_seen_at", time.time() - 300)
@@ -71,7 +71,7 @@ def test_spoken_confirm_needs_the_owner_in_view(tools, monkeypatch):
 def test_spoken_confirm_is_allowed_when_there_is_no_camera_to_check(tools, monkeypatch):
     monkeypatch.delenv("ALFRED_VOICE_CONFIRM", raising=False)
     monkeypatch.setattr(shared, "camera_checked_at", 0.0)
-    c.execute_tool("run_terminal_command", {"command": "dir"})
+    c.execute_tool("run_terminal_command", {"command": "del x.txt"})
     assert c.handle_confirmation_reply("confirm", source="voice") == "ran run_terminal_command"
 
 

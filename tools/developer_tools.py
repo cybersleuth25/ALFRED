@@ -368,44 +368,8 @@ def _is_blocked_command(command: str) -> bool:
     return any(p.search(command.strip()) for p in BLOCKED_COMMAND_PATTERNS)
 
 
-def run_terminal_command(command: str, cwd: str = "") -> str:
-    """
-    Executes a shell or terminal command with a 30s timeout.
-    Useful for running tests, build scripts, npm, pip, git, and python commands.
-    Only reachable after explicit user confirmation (see core_tools.execute_tool).
-    """
-    if _is_blocked_command(command):
-        return f"Error: Command '{command}' was blocked by Alfred's security sandbox."
-
-    target_cwd = str(_resolve_repo(cwd))
-    try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=target_cwd,
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        out = proc.stdout.strip()
-        err = proc.stderr.strip()
-
-        combined = out
-        if err:
-            combined += f"\n[stderr]: {err}"
-
-        if not combined:
-            combined = f"Command exited with returncode {proc.returncode} (no output)."
-
-        # Truncate to reasonable length for speech and chat
-        if len(combined) > 1500:
-            combined = combined[:1500] + f"\n... [truncated, {len(combined)} chars total]"
-
-        return f"💻 Terminal Output:\n{combined}"
-    except subprocess.TimeoutExpired:
-        return f"Command '{command}' timed out after 30 seconds."
-    except Exception as e:
-        return f"Execution error: {e}"
+# Runs in PowerShell with background jobs: see terminal_tools
+from tools.terminal_tools import run_terminal_command  # noqa: E402
 
 
 # ── 5. Meeting & Lecture Smart Notetaker ──

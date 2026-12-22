@@ -444,12 +444,12 @@ def test_each_part_of_a_compound_request_runs_without_the_model(monkeypatch):
     import llm_engine
     from tools import core_tools
     calls = []
-    monkeypatch.setattr(core_tools, "execute_tool", lambda name, kw: calls.append((name, kw)) or "ok")
+    monkeypatch.setattr(core_tools, "execute_tool", lambda name, kw: calls.append((name, kw)) or f"Opened {kw['target']}.")
     monkeypatch.setattr(llm_engine, "_agent_path", lambda turn: pytest.fail("the agent should not be needed"))
     monkeypatch.setattr(llm_engine, "_chat_path", lambda turn: pytest.fail("the chat model should not be needed"))
     spoken = []
     reply = llm_engine.generate_response("open notepad and chrome", tts_callback=spoken.append)
-    assert calls == [("launch_application", {"app_name": "notepad"}), ("launch_application", {"app_name": "chrome"})]
+    assert calls == [("open_item", {"target": "notepad"}), ("open_item", {"target": "chrome"})]
     assert "notepad" in reply and "chrome" in reply and len(spoken) == 2
 
 

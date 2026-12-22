@@ -35,6 +35,8 @@ export interface PendingApproval {
   tool: string;
   summary: string;
   expires_in: number;
+  /** The same request in plain words, for the approval card */
+  ask?: string;
   can_always?: boolean;
   /** Increases with every new request, so two identical requests are still told apart */
   id?: number;

@@ -76,3 +76,6 @@ models/personas/active_persona.txt
 
 # Face data of people Alfred has been introduced to
 Alfred_Workspace/people/
+Alfred_Workspace/app_index.json
+Alfred_Workspace/undo/
+Alfred_Workspace/jobs/
