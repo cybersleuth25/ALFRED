@@ -86,6 +86,21 @@
 .hud-corner.border-l { border-left-width: 1.5px; }
 .hud-corner.border-r { border-right-width: 1.5px; }
 
+/* Registered so they can be interpolated: changing persona turns the light in the room, it doesn't cut.
+   In steps, because every step restyles the whole page: ten are enough for a colour, sixty drop frames. */
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #cfa85e; }
+@property --bg { syntax: "<color>"; inherits: true; initial-value: #0f0f0e; }
+@property --surface { syntax: "<color>"; inherits: true; initial-value: #161614; }
+@property --surface-2 { syntax: "<color>"; inherits: true; initial-value: #1d1d1a; }
+@property --surface-3 { syntax: "<color>"; inherits: true; initial-value: #252521; }
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    transition-property: --accent, --bg, --surface, --surface-2, --surface-3;
+    transition-duration: 520ms;
+    transition-timing-function: steps(10, end);
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .core-halo::before {
     display: none;
@@ -168,11 +183,12 @@ button {
 }
 ::-webkit-scrollbar-thumb {
   background: var(--surface-3);
+  background-clip: content-box;
   border-radius: 99px;
-  border: 2px solid var(--bg);
+  border: 2px solid transparent;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #34342f;
+  background-color: color-mix(in oklab, var(--ink-3) 60%, var(--surface-3));
 }
 
 /* ── Shell texture: fixed, non-scrolling grain ── */
@@ -182,8 +198,9 @@ button {
   inset: 0;
   z-index: 60;
   pointer-events: none;
-  opacity: 0.045;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  opacity: 0.016;
+  background-image: url("./grain.png"); /* an image, not an SVG noise filter: those are recomputed on every repaint */
+  will-change: transform; /* its own layer, so nothing beneath makes it repaint */
 }
 
 /* ── Primitives ── */
@@ -271,7 +288,8 @@ button {
 @media (prefers-reduced-motion: reduce) {
   .skeleton::after,
   .eq span,
-  .rec-blink {
+  .rec-blink,
+  .word {
     animation: none;
   }
 }
@@ -390,94 +408,78 @@ html.island-mode #root {
   overflow: hidden !important; /* the desktop window is sized to the island; never scroll */
 }
 
-/* ── Cinematic stage ───────────────────────────────────────────── */
-
-/* One pool of light behind the core, falling off to the edges of the room */
-.stage-bg {
-  background:
-    radial-gradient(ellipse 58% 52% at 50% 44%, color-mix(in oklab, var(--accent) 9%, transparent) 0%, transparent 70%),
-    radial-gradient(ellipse 120% 90% at 50% 110%, color-mix(in oklab, var(--accent) 5%, transparent) 0%, transparent 60%),
-    var(--bg);
-}
-
-/* A floating readout: thin frame, see-through body, accent ticks on two corners */
-.hud-panel {
-  /* position comes from the element's own utility class (relative, absolute): setting it here would override those */
-  border: 1px solid var(--line-strong);
-  border-radius: 14px;
-  background: color-mix(in oklab, var(--surface) 66%, transparent);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.035);
-}
-.hud-panel::before,
-.hud-panel::after {
-  content: "";
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  border: 0 solid color-mix(in oklab, var(--accent) 80%, transparent);
-  pointer-events: none;
-}
-.hud-panel::before {
-  top: -1px;
-  left: -1px;
-  border-top-width: 1.5px;
-  border-left-width: 1.5px;
-  border-top-left-radius: 14px;
-}
-.hud-panel::after {
-  right: -1px;
-  bottom: -1px;
-  border-right-width: 1.5px;
-  border-bottom-width: 1.5px;
-  border-bottom-right-radius: 14px;
-}
-
-.hud-label {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: var(--ink-3);
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .hud-panel {
-    background: var(--surface);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-}
-
 /* ── Spatial console ───────────────────────────────────────────────
    One scene, no boxes: the orb in the middle, readouts hanging off it on
    hairlines, and a single glass bar along the bottom for everything you do. */
 
 .stage-bg {
   background:
-    radial-gradient(ellipse 46% 44% at 50% 40%, color-mix(in oklab, var(--accent) 11%, transparent) 0%, transparent 72%),
-    radial-gradient(ellipse 130% 70% at 50% 118%, color-mix(in oklab, var(--accent) 7%, transparent) 0%, transparent 62%),
-    radial-gradient(ellipse 100% 100% at 50% 50%, transparent 55%, rgb(0 0 0 / 0.38) 100%),
+    radial-gradient(ellipse 54% 58% at 50% 37%, color-mix(in oklab, var(--accent) 12%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 130% 60% at 50% 116%, color-mix(in oklab, var(--accent) 8%, transparent) 0%, transparent 64%),
+    radial-gradient(ellipse 100% 100% at 50% 45%, transparent 50%, rgb(0 0 0 / 0.42) 100%),
     var(--bg);
 }
 
-/* Frosted surface for things that float: the command bar, pages, menus */
-.glass,
-.hud-panel {
+/* The command bar: the one frosted surface. A backdrop blur is redone every time anything beneath
+   it changes, so nothing big and nothing that sits over the orb gets one. */
+.glass {
   border: 1px solid var(--line-strong);
   border-radius: 22px;
-  background: color-mix(in oklab, var(--surface) 72%, transparent);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
-  backdrop-filter: blur(22px) saturate(140%);
+  background: color-mix(in oklab, var(--surface) 76%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.06),
     0 30px 80px -30px rgb(0 0 0 / 0.75);
 }
-.hud-panel::before,
-.hud-panel::after {
-  content: none;
+.command-bar {
+  transition: border-color 240ms, box-shadow 320ms;
+}
+.command-bar:has(input:focus) {
+  border-color: color-mix(in oklab, var(--accent) 45%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 0 0 4px color-mix(in oklab, var(--accent) 9%, transparent),
+    0 30px 80px -30px rgb(0 0 0 / 0.75);
+}
+
+/* Everything else that floats: pages, menus, the palette. Solid, lit along the top edge. */
+.panel,
+.hud-panel {
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  background:
+    linear-gradient(to bottom, rgb(255 255 255 / 0.022), transparent 160px),
+    var(--surface);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 30px 80px -30px rgb(0 0 0 / 0.8);
+}
+.hud-panel {
+  border-radius: 16px;
+}
+
+/* The line that ties a readout to the orb. Bright while that system is running. */
+.callout path {
+  fill: none;
+  stroke-width: 1;
+  transition: stroke-opacity 700ms;
+}
+.callout circle {
+  fill: var(--accent);
+  transition: fill-opacity 700ms;
+}
+
+/* His words arrive one after another, as if said */
+.word {
+  display: inline-block;
+  animation: word 460ms var(--ease-out-soft) both;
+}
+@keyframes word {
+  from {
+    opacity: 0;
+    transform: translateY(0.32em);
+  }
 }
 
 .hud-label {
@@ -488,31 +490,6 @@ html.island-mode #root {
   text-transform: none;
   color: var(--ink-3);
 }
-
-/* A readout's leader line: runs from the text toward the orb and ends in a bead */
-.leader {
-  position: relative;
-  height: 1px;
-  flex: 1 1 0;
-  min-width: 24px;
-}
-.leader.to-right {
-  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--accent) 55%, transparent));
-}
-.leader.to-left {
-  background: linear-gradient(270deg, transparent, color-mix(in oklab, var(--accent) 55%, transparent));
-}
-.leader::after {
-  content: "";
-  position: absolute;
-  top: -2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.leader.to-right::after { right: -2px; }
-.leader.to-left::after { left: -2px; }
 
 /* Name tag that appears above a bar button */
 .tip {
@@ -542,6 +519,11 @@ html.island-mode #root {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+}
+
+/* A panel takes focus when it opens so the keyboard is inside it; that isn't something to outline */
+[role="dialog"]:focus-visible {
+  outline: none;
 }
 
 /* Inputs that sit inside a surface which already shows focus */

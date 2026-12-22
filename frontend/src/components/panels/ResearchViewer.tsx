@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Books, MagnifyingGlass } from '@phosphor-icons/react';
 import PageHeader from '../../ui/PageHeader';
-import Markdown, { ProseSkeleton } from '../../ui/Markdown';
+import Markdown from '../../ui/Markdown';
+import ProseSkeleton from '../../ui/ProseSkeleton';
 
 interface DossierMeta {
   filename: string;

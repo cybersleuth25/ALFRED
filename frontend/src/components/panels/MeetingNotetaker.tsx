@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowClockwise, Check, Copy, Notepad, Record, Stop } from '@phosphor-icons/react';
 import PageHeader from '../../ui/PageHeader';
-import Markdown, { ProseSkeleton } from '../../ui/Markdown';
+import Markdown from '../../ui/Markdown';
+import ProseSkeleton from '../../ui/ProseSkeleton';
 import VoiceLine from '../../ui/VoiceLine';
 
 interface MeetingFile {
@@ -27,6 +28,13 @@ interface MeetingNotetakerProps {
 function mmss(total: number) {
   const s = Math.max(0, Math.floor(total || 0));
   return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/** "2026-12-21 16:10" -> "21 Dec, 16:10"; anything unexpected is shown as it came */
+function when(modified: string) {
+  const d = new Date(modified.replace(' ', 'T'));
+  if (Number.isNaN(d.getTime())) return modified;
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}, ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
 export default function MeetingNotetaker({ personaColor }: MeetingNotetakerProps) {
@@ -220,7 +228,7 @@ export default function MeetingNotetaker({ personaColor }: MeetingNotetakerProps
                   className={`press block w-full rounded-xl px-3 py-3 text-left ${on ? 'bg-surface-2 shadow-[inset_2px_0_0_var(--accent)]' : 'hover:bg-surface'}`}
                 >
                   <p className={`truncate text-[14px] ${on ? 'text-ink' : 'text-ink-2'}`}>{f.title}</p>
-                  <p className="tnum mt-0.5 font-mono text-[12px] text-ink-3">{f.modified}</p>
+                  <p className="tnum mt-0.5 text-[12px] text-ink-3">{when(f.modified)}</p>
                 </button>
               );
             })

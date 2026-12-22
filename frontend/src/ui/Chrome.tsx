@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AppWindow, ArrowSquareOut, CaretDown, CheckCircle, Heartbeat, Pause, Play, Record, SpeakerHigh, SpeakerSlash, XCircle } from '@phosphor-icons/react';
 import { PERSONAS, accentFor, personaLabel, type Health, type MeetingStatus, type OrbState, type Persona } from '../lib/useAlfred';
-import { NAV, type View } from './nav';
 
 function Popover({ open, onClose, label, align, children }: { open: boolean; onClose: () => void; label: string; align: 'left' | 'right'; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -68,7 +67,7 @@ function Clock() {
         {now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}
         <span className="ml-0.5 text-[13px] tracking-normal text-ink-3">:{String(now.getSeconds()).padStart(2, '0')}</span>
       </span>
-      <span className="hidden text-[13px] text-ink-2 md:inline">{now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</span>
+      <span className="hidden text-[13px] text-ink-2 min-[1180px]:inline">{now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}</span>
     </p>
   );
 }
@@ -83,7 +82,8 @@ interface TopBarProps {
   orbState: OrbState;
   halted: boolean;
   paused: boolean;
-  connected: boolean;
+  /** Gone for long enough to say so */
+  unreachable: boolean;
   health: Health | null;
   meeting: MeetingStatus;
   islandVisible: boolean;
@@ -101,8 +101,8 @@ export function TopBar(p: TopBarProps) {
   const failing = p.health?.checks.filter((c) => !c.ok) ?? [];
 
   return (
-    <header className="relative z-30 flex h-16 shrink-0 items-center justify-between gap-6 px-8 lg:px-[104px]">
-      <div className="flex min-w-0 items-center gap-6">
+    <header className="pointer-events-auto relative z-30 flex h-16 shrink-0 items-center justify-between gap-6 px-8 lg:px-[104px]">
+      <div data-topbar="left" className="flex min-w-0 items-center gap-6">
         <Clock />
         <div className="relative">
           <button
@@ -113,7 +113,7 @@ export function TopBar(p: TopBarProps) {
           >
             <span className="h-2 w-2 rounded-full bg-accent" aria-hidden />
             {personaLabel(p.persona)}
-            <CaretDown size={12} className="text-ink-3" />
+            <CaretDown size={12} className={`text-ink-3 transition-transform duration-300 ease-out-soft ${menu === 'persona' ? 'rotate-180' : ''}`} />
           </button>
           <Popover open={menu === 'persona'} onClose={() => setMenu(null)} label="Choose persona" align="left">
             <p className="px-3 pb-1 pt-2 text-[12px] text-ink-3">Who's on duty</p>
@@ -146,15 +146,15 @@ export function TopBar(p: TopBarProps) {
           </button>
         )}
         <div className="relative">
-          <IconButton label={failing.length ? `${failing.length} system checks failing` : 'System health'} onClick={() => setMenu(menu === 'health' ? null : 'health')} active={menu === 'health'}>
+          <IconButton label={failing.length ? `${failing.length} system check${failing.length === 1 ? '' : 's'} failing` : 'System health'} onClick={() => setMenu(menu === 'health' ? null : 'health')} active={menu === 'health'}>
             <span className="relative">
               <Heartbeat size={19} />
-              {(failing.length > 0 || !p.connected) && <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-warn" />}
+              {(failing.length > 0 || p.unreachable) && <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-warn" />}
             </span>
           </IconButton>
           <Popover open={menu === 'health'} onClose={() => setMenu(null)} label="System health" align="right">
             <p className="px-3 pb-2 pt-2 text-[12px] text-ink-3">
-              {!p.connected ? 'Not connected to the backend' : failing.length ? `${failing.length} of ${p.health?.checks.length} checks need attention` : 'All checks passing'}
+              {p.unreachable ? 'Not connected to the backend' : failing.length ? `${failing.length} of ${p.health?.checks.length} checks need${failing.length === 1 ? 's' : ''} attention` : 'All checks passing'}
             </p>
             <div className="flex max-h-80 flex-col overflow-y-auto">
               {(p.health?.checks ?? []).map((c) => (
@@ -186,33 +186,5 @@ export function TopBar(p: TopBarProps) {
         </IconButton>
       </div>
     </header>
-  );
-}
-
-/** Five places to go, floating at the left edge. Number keys 1 to 5 do the same. */
-export function Dock({ view, onView, recording }: { view: View; onView: (v: View) => void; recording: boolean }) {
-  const reduce = useReducedMotion();
-  return (
-    <nav aria-label="Main" className="hud-panel absolute left-5 top-1/2 z-30 hidden -translate-y-1/2 flex-col gap-1 p-1.5 lg:flex">
-      {NAV.map(({ id, label, icon: NavIcon }, i) => {
-        const on = view === id;
-        return (
-          <button
-            key={id}
-            onClick={() => onView(id)}
-            aria-current={on ? 'page' : undefined}
-            aria-label={label}
-            title={`${label} (${i + 1})`}
-            className={`press relative grid h-11 w-11 place-items-center rounded-[10px] ${on ? 'text-accent' : 'text-ink-3 hover:text-ink'}`}
-          >
-            {on && <motion.span layoutId="dock-active" className="absolute inset-0 rounded-[10px] bg-surface-2" transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 34 }} />}
-            <span className="relative">
-              <NavIcon size={20} weight={on ? 'fill' : 'regular'} />
-              {id === 'notes' && recording && <span className="rec-blink absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-danger" aria-label="Recording" />}
-            </span>
-          </button>
-        );
-      })}
-    </nav>
   );
 }

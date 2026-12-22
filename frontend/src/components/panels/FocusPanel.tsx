@@ -171,7 +171,7 @@ export default function FocusPanel({ focusState }: FocusPanelProps) {
                 <p className="tnum mt-1 text-[76px] font-extralight leading-none tracking-[-0.06em] text-ink">{mmss(remaining)}</p>
                 <div className="mt-5 flex justify-center gap-2" aria-label={`${cycle % 4} of 4 blocks before a long break`}>
                   {[0, 1, 2, 3].map((i) => (
-                    <span key={i} className={`h-1.5 w-6 rounded-full ${i < cycle % 4 ? 'bg-accent' : 'bg-surface-3'}`} />
+                    <span key={i} className={`h-1.5 w-6 rounded-full ${i < cycle % 4 ? 'bg-accent' : 'bg-line-strong'}`} />
                   ))}
                 </div>
               </div>

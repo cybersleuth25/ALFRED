@@ -1,4 +1,4 @@
-import { forwardRef, useState, type ReactNode } from 'react';
+import { forwardRef, memo, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowUp, Bug, CircleNotch, ClockCounterClockwise, Monitor, MoonStars } from '@phosphor-icons/react';
 import { NAV, type View } from './nav';
@@ -60,7 +60,7 @@ const CommandBar = forwardRef<HTMLInputElement, CommandBarProps>(function Comman
   };
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 bottom-6 z-30 flex flex-col items-center gap-3 px-6">
+    <div className="pointer-events-none absolute inset-x-0 bottom-6 z-40 flex flex-col items-center gap-3 px-6">
       <AnimatePresence>
         {p.suggestions.length > 0 && (
           <motion.div
@@ -76,8 +76,8 @@ const CommandBar = forwardRef<HTMLInputElement, CommandBarProps>(function Comman
                 onClick={() => submit(s)}
                 initial={reduce ? false : { opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.7 + i * 0.06, duration: 0.5, ease: EASE }}
-                className="press rounded-full border border-line px-3.5 py-1.5 text-[13px] text-ink-2 hover:border-line-strong hover:bg-surface hover:text-ink"
+                transition={{ delay: 0.9 + i * 0.05, duration: 0.5, ease: EASE }}
+                className="press rounded-full border border-line bg-bg/40 px-3.5 py-1.5 text-[13px] text-ink-2 hover:border-line-strong hover:bg-surface hover:text-ink"
               >
                 {s}
               </motion.button>
@@ -86,13 +86,13 @@ const CommandBar = forwardRef<HTMLInputElement, CommandBarProps>(function Comman
         )}
       </AnimatePresence>
       {error && (
-        <p role="alert" className="pointer-events-auto text-[13px] text-danger">
+        <p role="alert" className="pointer-events-auto rounded-full border border-line-strong bg-surface px-4 py-1.5 text-[13px] text-danger">
           {error}
         </p>
       )}
 
       <motion.div
-        className="glass pointer-events-auto flex h-[60px] w-full max-w-[980px] items-center gap-1 px-2.5"
+        className="glass command-bar pointer-events-auto flex h-[60px] w-full max-w-[980px] items-center gap-1 px-2.5"
         initial={reduce ? false : { opacity: 0, y: 28 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ type: 'spring', stiffness: 220, damping: 26, delay: 0.15 }}
@@ -189,4 +189,4 @@ const CommandBar = forwardRef<HTMLInputElement, CommandBarProps>(function Comman
   );
 });
 
-export default CommandBar;
+export default memo(CommandBar);

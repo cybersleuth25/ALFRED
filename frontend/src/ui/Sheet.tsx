@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { X } from '@phosphor-icons/react';
 
@@ -14,6 +14,15 @@ interface SheetProps {
 /** Slides in from the right over the console; Esc or the backdrop closes it. */
 export default function Sheet({ open, title, subtitle, onClose, footer, children }: SheetProps) {
   const reduce = useReducedMotion();
+  const panel = useRef<HTMLElement>(null);
+
+  // The keyboard goes into the panel with you, and back to where it was when you leave
+  useEffect(() => {
+    if (!open) return;
+    const before = document.activeElement as HTMLElement | null;
+    panel.current?.focus({ preventScroll: true });
+    return () => before?.focus?.({ preventScroll: true });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -25,23 +34,26 @@ export default function Sheet({ open, title, subtitle, onClose, footer, children
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50">
+        <div className="fixed inset-0 z-[62]">
           <motion.div
-            className="absolute inset-0 bg-[rgb(8_8_7/0.6)] backdrop-blur-[2px]"
+            className="absolute inset-0 bg-[rgb(5_6_7/0.62)]"
+            transition={{ duration: 0.22 }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={onClose}
           />
           <motion.aside
+            ref={panel}
+            tabIndex={-1}
             role="dialog"
             aria-modal
             aria-label={title}
-            initial={reduce ? { opacity: 0 } : { x: 48, opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={reduce ? { opacity: 0 } : { x: 32, opacity: 0, transition: { duration: 0.18 } }}
-            transition={{ type: 'spring', stiffness: 300, damping: 34 }}
-            className="absolute inset-y-3 right-3 flex w-[min(560px,calc(100vw-24px))] flex-col overflow-hidden rounded-[20px] border border-line-strong bg-surface shadow-[0_40px_120px_-30px_rgb(0_0_0/0.9)]"
+            initial={reduce ? { opacity: 0 } : { x: 'calc(100% + 24px)' }}
+            animate={reduce ? { opacity: 1 } : { x: 0 }}
+            exit={reduce ? { opacity: 0 } : { x: 'calc(100% + 24px)', transition: { duration: 0.24, ease: [0.5, 0, 0.8, 0.4] } }}
+            transition={{ type: 'spring', stiffness: 270, damping: 32 }}
+            className="absolute inset-y-3 right-3 flex outline-none will-change-transform w-[min(560px,calc(100vw-24px))] flex-col overflow-hidden rounded-[20px] border border-line-strong bg-surface shadow-[0_40px_120px_-30px_rgb(0_0_0/0.9)]"
           >
             <header className="flex items-start justify-between gap-4 px-7 pb-5 pt-6">
               <div className="min-w-0">

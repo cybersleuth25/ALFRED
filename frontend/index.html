@@ -8,6 +8,13 @@
     <meta name="description" content="Alfred, a personal assistant for the desktop" />
     <meta name="theme-color" content="#0f0f0e" />
     <title>Alfred</title>
+    <script>
+      // Whoever was on duty last time, before the first paint, so the room doesn't flash gold and then change
+      try {
+        var p = JSON.parse(localStorage.getItem('alfred_persona') || 'null');
+        if (p && /^[a-z]+$/.test(p.name)) document.documentElement.dataset.persona = p.name;
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

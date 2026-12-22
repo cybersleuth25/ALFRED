@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowsInLineHorizontal,
   ArrowsOutLineHorizontal,
@@ -337,12 +337,35 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       ? "Something needs your approval."
       : greeting(honorific));
 
-  useEffect(() => {
-    if (textMeasureRef.current) {
-      const w = Math.ceil(textMeasureRef.current.getBoundingClientRect().width);
-      if (w > 0) setMeasuredTextWidth(w);
-    }
+  useLayoutEffect(() => {
+    let gone = false;
+    const measure = () => {
+      const w = Math.ceil(textMeasureRef.current?.offsetWidth ?? 0);
+      if (w > 0 && !gone) setMeasuredTextWidth(w);
+    };
+    measure();
+    void document.fonts?.ready.then(measure);
+    return () => {
+      gone = true;
+    };
   }, [caption]);
+
+  // In the console it hangs between the clock and the buttons; it may never grow over them
+  const [maxCompact, setMaxCompact] = useState(460);
+  useEffect(() => {
+    if (standalone) return;
+    const fit = () => {
+      const left = document.querySelector("[data-topbar='left']")?.getBoundingClientRect().right;
+      if (left) setMaxCompact(Math.max(120, Math.min(460, 2 * (window.innerWidth / 2 - left - 18))));
+    };
+    const id = window.setTimeout(fit, 60); // after the new persona's name has been laid out
+    void document.fonts?.ready.then(fit);
+    window.addEventListener("resize", fit);
+    return () => {
+      window.clearTimeout(id);
+      window.removeEventListener("resize", fit);
+    };
+  }, [standalone, persona.name]);
 
   // ── Mode / view resolution ──
   const live = orbState !== "idle" || recentCaption || !!peek || !!focus?.active || !!music?.playing || !!meeting?.active || finished;
@@ -355,7 +378,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     idleCapsule && mode === "compact" && !hovered && orbState === "idle" && !recentCaption && !peek && !music?.playing && !approval && !focus?.active && !meeting?.active;
   const compactWidth = isCapsule
     ? 52
-    : Math.max(160, Math.min(460, measuredTextWidth + 48 + (topActivity ? ACTIVITY_W[topActivity.kind] + 8 : 0) + (failing.length ? 12 : 0) + 36));
+    : Math.max(Math.min(160, maxCompact), Math.min(maxCompact, measuredTextWidth + 48 + (topActivity ? ACTIVITY_W[topActivity.kind] + 8 : 0) + (failing.length ? 12 : 0) + 36));
   const compactRadius = isCapsule ? 16 : 14;
 
   const size =
@@ -692,7 +715,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`ci ${standalone ? "absolute" : "fixed"} top-0 left-1/2 -translate-x-1/2 z-[60] select-none`}
+      className={`ci ${standalone ? "absolute" : "fixed"} top-0 left-1/2 -translate-x-1/2 ${approval ? "z-[70]" : "z-[60]"} select-none`}
       style={{ padding: "0 14px 14px", ["--accent" as string]: accent } as React.CSSProperties}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
@@ -703,7 +726,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       <span
         ref={textMeasureRef}
         className="invisible absolute -top-[9999px] left-0 pointer-events-none whitespace-nowrap text-[12px] font-normal tracking-tight"
-        style={{ fontFamily: 'system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif' }}
         aria-hidden
       >
         {caption}
@@ -756,7 +778,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   handleClose();
                 }}
                 className="w-4 h-4 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/15 transition-all opacity-0 group-hover:opacity-100 shrink-0 text-[10px]"
-                title="Remove / Hide Notch"
+                title="Hide the notch"
               >
                 <X size={11} weight="bold" />
               </button>
@@ -768,7 +790,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             <div className="h-full flex flex-col gap-2 pl-[140px] pr-4 pt-3 pb-3.5">
               <div className="flex items-center gap-2 h-5">
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>{persona.display_name}</span>
-                <span className="text-[10px] uppercase tracking-[.14em]" style={{ color: accent }}>{mood === "talking" ? "speaking" : mood}</span>
+                <span className="text-[11.5px] first-letter:uppercase inline-block" style={{ color: accent }}>{mood === "talking" ? "speaking" : mood}</span>
                 <div className="ml-auto flex items-center gap-1.5">
                   {sentryActive && <ShieldCheck size={13} weight="fill" className="text-ok" aria-label="Sentry is watching" />}
                   {onTogglePause && (orbState === "speaking" || paused) && (
@@ -833,7 +855,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   )}
                   <button
                     className="round ml-1 hover:!text-rose-400 hover:!border-rose-400/40"
-                    title="Remove / Hide Notch"
+                    title="Hide the notch"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleClose();
@@ -914,7 +936,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                   type="button"
                   className={`pill ${idleCapsule ? "on" : ""}`}
                   onClick={toggleIdleCapsule}
-                  title={idleCapsule ? "Mini-Capsule on idle is enabled (click for Auto-Hug)" : "Auto-Hug width enabled (click for Mini-Capsule)"}
+                  title={idleCapsule ? "Shrinks to a dot when nothing is happening (click to always show text)" : "Always shows text (click to shrink to a dot when nothing is happening)"}
                 >
                   {idleCapsule ? <ArrowsInLineHorizontal size={13} /> : <ArrowsOutLineHorizontal size={13} />}
                   {idleCapsule ? "Capsule" : "Fit text"}
@@ -949,7 +971,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               <div className="flex items-center gap-2 h-5">
                 <button className="round" title="Back" onClick={(e) => { e.stopPropagation(); setHealthOpen(false); }}><CaretLeft size={11} weight="bold" /></button>
                 <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>House checks</span>
-                <span className="text-[10px] uppercase tracking-[.14em] text-amber-300">
+                <span className="text-[11.5px] text-amber-300">
                   {failing.length} issue{failing.length === 1 ? "" : "s"}
                 </span>
                 <button className="round ml-auto" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
@@ -981,7 +1003,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                 <span className="ml-auto text-[10.5px] tabular-nums" style={{ color: approvalLeft <= 15 ? "#fca5a5" : "var(--dim3)" }}>{approvalLeft}s</span>
                 <button
                   className="round hover:!text-rose-400 hover:!border-rose-400/40"
-                  title="Remove / Hide Notch"
+                  title="Hide the notch"
                   onClick={(e) => {
                     e.stopPropagation();
                     handleClose();
@@ -1058,7 +1080,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               className="block h-full w-full rounded-full"
               onClick={() => mode === "compact" && setOpen(true)}
             >
-              <Core state={orbState} halted={false} paused={paused} connected color={accent} compact />
+              <Core state={orbState} halted={false} paused={paused} connected color={accent} compact asleep={mode === "hidden"} />
             </button>
           )}
         </div>
@@ -1142,4 +1164,4 @@ const CompactActivity: React.FC<{ activity: Activity; orbState: OrbState; accent
   }
 };
 
-export default DynamicIsland;
+export default memo(DynamicIsland);

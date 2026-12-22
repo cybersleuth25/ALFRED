@@ -69,13 +69,13 @@ export default function Palette({ open, onClose, items, personaLabel, onAsk }: P
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-[55]">
-          <motion.div className="absolute inset-0 bg-[rgb(6_6_6/0.55)] backdrop-blur-[3px]" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={close} />
+        <div className="fixed inset-0 z-[62]">
+          <motion.div className="absolute inset-0 bg-[rgb(5_6_7/0.66)]" transition={{ duration: 0.18 }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={close} />
           <motion.div
             role="dialog"
             aria-modal="true"
             aria-label="Command palette"
-            className="glass absolute left-1/2 top-[18vh] w-[min(600px,calc(100vw-32px))] overflow-hidden"
+            className="panel will-change-[transform,opacity] absolute left-1/2 top-[18vh] w-[min(600px,calc(100vw-32px))] overflow-hidden"
             style={{ x: '-50%' }}
             initial={reduce ? { opacity: 0 } : { opacity: 0, y: -14, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -122,11 +122,18 @@ export default function Palette({ open, onClose, items, personaLabel, onAsk }: P
                     data-active={on}
                     onPointerMove={() => setActive(i)}
                     onClick={() => run(it)}
-                    className={`flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left ${on ? 'bg-surface-3 text-ink' : 'text-ink-2'}`}
+                    className={`relative flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left ${on ? 'text-ink' : 'text-ink-2'}`}
                   >
-                    <ItemIcon size={18} className={`shrink-0 ${on ? 'text-accent' : 'text-ink-3'}`} />
-                    <span className="min-w-0 flex-1 truncate text-[14.5px]">{it.label}</span>
-                    {it.hint && <span className="shrink-0 font-mono text-[11px] text-ink-3">{it.hint}</span>}
+                    {on && (
+                      <motion.span
+                        layoutId="palette-active"
+                        className="absolute inset-0 rounded-[13px] bg-surface-3"
+                        transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 900, damping: 58 }}
+                      />
+                    )}
+                    <ItemIcon size={18} className={`relative shrink-0 ${on ? 'text-accent' : 'text-ink-3'}`} />
+                    <span className="relative min-w-0 flex-1 truncate text-[14.5px]">{it.label}</span>
+                    {it.hint && <span className="relative shrink-0 font-mono text-[11px] text-ink-3">{it.hint}</span>}
                   </button>
                 );
               })}

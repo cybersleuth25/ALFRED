@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowCounterClockwise, X } from '@phosphor-icons/react';
 import Sheet from './Sheet';
 
@@ -22,6 +23,7 @@ const day = (iso: string) => new Date(iso).toLocaleDateString('en-GB', { day: 'n
 
 /** What he knows about the user: every fact, the words it came from, and a way to remove it. */
 export default function Facts({ open, onClose, personaLabel, version }: FactsProps) {
+  const reduce = useReducedMotion();
   const [facts, setFacts] = useState<Fact[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [removed, setRemoved] = useState<Fact | null>(null);
@@ -99,8 +101,17 @@ export default function Facts({ open, onClose, personaLabel, version }: FactsPro
         </p>
       )}
       <ul className="flex select-text flex-col">
+        <AnimatePresence initial={false}>
         {facts?.map((f) => (
-          <li key={f.id} className="flex items-start justify-between gap-4 border-b border-line py-4 first:pt-0 last:border-0">
+          <motion.li
+            key={f.id}
+            className="overflow-hidden border-b border-line last:border-0"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 380, damping: 38 }}
+          >
+            <div className="flex items-start justify-between gap-4 py-4">
             <div className="min-w-0">
               <p className="text-[15px] leading-snug text-ink">{f.fact}</p>
               <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-3">
@@ -117,8 +128,10 @@ export default function Facts({ open, onClose, personaLabel, version }: FactsPro
             >
               <X size={16} />
             </button>
-          </li>
+            </div>
+          </motion.li>
         ))}
+        </AnimatePresence>
       </ul>
     </Sheet>
   );

@@ -38,7 +38,7 @@ function Stat({ label, value, tone = 'text-ink' }: { label: string; value: strin
   return (
     <div>
       <p className="text-[12px] text-ink-3">{label}</p>
-      <p className={`mt-1 text-[17px] capitalize ${tone}`}>{value}</p>
+      <p className={`mt-1 text-[17px] first-letter:uppercase ${tone}`}>{value}</p>
     </div>
   );
 }

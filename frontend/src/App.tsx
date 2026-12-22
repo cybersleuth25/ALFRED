@@ -1,12 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AppWindow, ArrowClockwise, Bug, ClockCounterClockwise, Monitor, MoonStars, SpeakerHigh, SpeakerSlash, UserList, UserSwitch, X } from '@phosphor-icons/react';
 import { DesktopButler } from './components/ButlerMascot';
 import DynamicIsland from './components/DynamicIsland';
-import SentryDashboard from './components/SentryDashboard';
-import FocusPanel from './components/panels/FocusPanel';
-import MeetingNotetaker from './components/panels/MeetingNotetaker';
-import ResearchViewer from './components/panels/ResearchViewer';
 import { PERSONAS, personaLabel, useAlfred } from './lib/useAlfred';
 import { TopBar } from './ui/Chrome';
 import { NAV, type View } from './ui/nav';
@@ -16,8 +12,24 @@ import Palette, { type PaletteItem } from './ui/Palette';
 import Orb from './ui/Orb';
 import Sheet from './ui/Sheet';
 import Facts from './ui/Facts';
-import Markdown, { ProseSkeleton } from './ui/Markdown';
+import ProseSkeleton from './ui/ProseSkeleton';
+import ApprovalCard from './ui/ApprovalCard';
+import { useRoom } from './ui/room';
 import './index.css';
+
+// Not needed to paint the room; fetched as soon as it has settled, so the first visit is instant too
+const loadPages = {
+  sentry: () => import('./components/SentryDashboard'),
+  focus: () => import('./components/panels/FocusPanel'),
+  notes: () => import('./components/panels/MeetingNotetaker'),
+  research: () => import('./components/panels/ResearchViewer'),
+};
+const loadMarkdown = () => import('./ui/Markdown');
+const SentryDashboard = lazy(loadPages.sentry);
+const FocusPanel = lazy(loadPages.focus);
+const MeetingNotetaker = lazy(loadPages.notes);
+const ResearchViewer = lazy(loadPages.research);
+const Markdown = lazy(loadMarkdown);
 
 interface ScreenAnalysis {
   success?: boolean;
@@ -37,7 +49,13 @@ interface DebriefData {
   };
 }
 
+const NO_SUGGESTIONS: string[] = [];
 const SUGGESTIONS = ["What's on my calendar today?", 'Any news on Chikkamagaluru?', 'Play something to focus to', 'Remind me to stretch in an hour'];
+
+function closeIslandWindow() {
+  if (window.pywebview?.api?.close) window.pywebview.api.close();
+  else window.close();
+}
 
 function errorText(e: unknown) {
   return e instanceof Error ? e.message : 'Unknown error';
@@ -60,6 +78,18 @@ function store(key: string, value: boolean) {
   }
 }
 
+const FLIGHT = { type: 'spring', stiffness: 150, damping: 23, mass: 0.9 } as const;
+// The orb's place while a page is open: the centre of the empty square left of the clock
+const PARKED = { x: 52, y: 32, size: 76 };
+
+// Pages stand in the order of the bar: going right brings the next one in from the right
+const PAGE = {
+  enter: (dir: number) => ({ opacity: 0, x: dir * 56 }),
+  here: { opacity: 1, x: 0 },
+  leave: (dir: number) => ({ opacity: 0, x: dir * -40, transition: { duration: 0.16, ease: [0.4, 0, 1, 1] as const } }),
+};
+const FADE = { enter: { opacity: 0 }, here: { opacity: 1 }, leave: { opacity: 0, transition: { duration: 0.1 } } };
+
 const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
 // The desktop butler's own tiny window (desktop_island.py) renders just him
 const IS_MASCOT = params.get('mode') === 'mascot';
@@ -72,7 +102,13 @@ export function App() {
 function Console() {
   const a = useAlfred();
   const reduce = useReducedMotion();
-  const [view, setView] = useState<View>('home');
+  const room = useRoom();
+  const [{ view, dir }, setPlace] = useState<{ view: View; dir: number }>({ view: 'home', dir: 1 });
+  const setView = useCallback((next: View) => {
+    const at = (v: View) => NAV.findIndex((n) => n.id === v);
+    setPlace((cur) => (cur.view === next ? cur : { view: next, dir: at(next) >= at(cur.view) ? 1 : -1 }));
+  }, []);
+  const [parkHover, setParkHover] = useState(false);
   const [islandVisible, setIslandVisible] = useState(() => stored('alfred_island_visible', true));
   const composerRef = useRef<HTMLInputElement>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -95,7 +131,7 @@ function Console() {
   const [debriefLoading, setDebriefLoading] = useState(false);
 
   // The sentence being spoken right now, when there is one; the finished line only lands after he stops
-  const latestCaption = a.caption || (a.transcript.length ? a.transcript[a.transcript.length - 1].text : 'Standing by.');
+  const latestCaption = a.caption || (a.transcript.length ? a.transcript[a.transcript.length - 1].text : '');
 
   const toggleIsland = useCallback(() => {
     setIslandVisible((v) => {
@@ -154,6 +190,15 @@ function Console() {
     }
   }, []);
 
+  useEffect(() => {
+    if (IS_ISLAND) return;
+    const id = window.setTimeout(() => {
+      Object.values(loadPages).forEach((load) => void load());
+      void loadMarkdown();
+    }, 1800);
+    return () => window.clearTimeout(id);
+  }, []);
+
   // Keyboard: 1-5 switch views, "/" jumps to the composer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -182,7 +227,14 @@ function Console() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, [setView]);
+
+  const hideIsland = useCallback(() => {
+    setIslandVisible(false);
+    store('alfred_island_visible', false);
   }, []);
+  const openHistory = useCallback(() => setHistoryOpen(true), []);
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
 
   const island = (standalone: boolean) => (
     <DynamicIsland
@@ -199,14 +251,7 @@ function Console() {
       meetingState={a.meeting}
       onApprovalExpire={a.dismissApproval}
       standalone={standalone}
-      onClose={
-        standalone
-          ? () => (window.pywebview?.api?.close ? window.pywebview.api.close() : window.close())
-          : () => {
-              setIslandVisible(false);
-              store('alfred_island_visible', false);
-            }
-      }
+      onClose={standalone ? closeIslandWindow : hideIsland}
     />
   );
 
@@ -228,85 +273,139 @@ function Console() {
     { id: 'notch', label: islandVisible ? 'Hide the notch' : 'Show the notch', icon: AppWindow, run: toggleIsland },
   ];
 
+  const home = view === 'home';
+  // Behind a sheet or the palette the whole room steps back
+  const behind = paletteOpen || historyOpen || factsOpen || screenOpen || debriefOpen;
+  const orb = home
+    ? { x: room.cx - room.box / 2, y: room.cy - room.box / 2, scale: 1 }
+    : { x: PARKED.x - room.box / 2, y: PARKED.y - room.box / 2, scale: (PARKED.size / room.box) * (parkHover ? 1.14 : 1) };
+
   return (
-    <div className="app-shell relative flex h-[100dvh] w-screen select-none overflow-hidden bg-bg text-ink">
+    <div className="app-shell relative h-[100dvh] w-screen select-none overflow-hidden bg-bg text-ink">
       {islandVisible && island(false)}
 
-      {/* One room. Home is the room itself; a page slides in over it and the orb steps aside into the corner. */}
-      <div className="stage-bg absolute inset-0" aria-hidden />
+      <motion.div
+        className="absolute inset-0"
+        initial={false}
+        animate={reduce ? {} : { scale: behind ? 0.975 : 1 }}
+        transition={{ type: 'spring', stiffness: 260, damping: 32 }}
+      >
+        <div className="stage-bg absolute inset-0" aria-hidden />
 
-      <div className="relative flex min-w-0 flex-1 flex-col">
-        <TopBar
-          persona={a.persona}
-          orbState={a.orbState}
-          halted={a.halted}
-          paused={a.paused}
-          connected={a.connected}
-          health={a.health}
-          meeting={a.meeting}
-          islandVisible={islandVisible}
-          onSwitchPersona={a.switchPersona}
-          onToggleHalt={a.toggleHalt}
-          onTogglePause={a.togglePause}
-          onToggleIsland={toggleIsland}
-          onDetachIsland={() => fetch('/api/island/launch', { method: 'POST' }).catch(() => undefined)}
-          onOpenNotes={() => setView('notes')}
-        />
+        {/* One room. Home is the room itself; a page opens over it and the orb steps aside into the corner. */}
+        <Scene alfred={a} room={room} active={home} asking={!!a.approval && !islandVisible} onOpen={setView} />
 
-        {/* The orb, parked: one click brings the room back */}
-        {view !== 'home' && (
-          <motion.button
-            layoutId="orb"
-            onClick={() => setView('home')}
-            aria-label={`Back to ${name}`}
-            title="Back home (Esc)"
-            className="absolute left-7 top-2 z-40 h-12 w-12 rounded-full"
-            transition={reduce ? { duration: 0 } : { type: 'spring', stiffness: 170, damping: 24 }}
-            whileHover={reduce ? undefined : { scale: 1.12 }}
-            whileTap={{ scale: 0.94 }}
-          >
-            <Orb state={a.orbState} halted={a.halted} paused={a.paused} connected={a.connected} color={a.persona.color} />
-          </motion.button>
-        )}
+        <motion.div
+          className="pointer-events-none absolute left-0 top-0 will-change-transform"
+          // Over the page while he flies to the corner; under the menus of the top bar when he is home
+          style={{ width: room.box, height: room.box, zIndex: home ? 0 : 20 }}
+          initial={false}
+          animate={orb}
+          transition={reduce ? { duration: 0 } : FLIGHT}
+        >
+          <Orb
+            state={a.orbState}
+            halted={a.halted}
+            paused={a.paused}
+            connected={a.connected}
+            color={a.persona.color}
+            small={!home}
+            pulse={`${a.persona.name.toLowerCase()}-${a.connected}`}
+          />
+        </motion.div>
 
-        <main className="relative min-h-0 flex-1">
-          <motion.div
-            className="absolute inset-0"
-            animate={view === 'home' ? { opacity: 1 } : { opacity: 0 }}
-            transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
-            inert={view !== 'home'}
-          >
-            <Scene alfred={a} active={view === 'home'} onOpen={setView} />
-          </motion.div>
+        <div className="pointer-events-none absolute inset-0 flex flex-col">
+          <TopBar
+            persona={a.persona}
+            orbState={a.orbState}
+            halted={a.halted}
+            paused={a.paused}
+            unreachable={a.unreachable}
+            health={a.health}
+            meeting={a.meeting}
+            islandVisible={islandVisible}
+            onSwitchPersona={a.switchPersona}
+            onToggleHalt={a.toggleHalt}
+            onTogglePause={a.togglePause}
+            onToggleIsland={toggleIsland}
+            onDetachIsland={() => fetch('/api/island/launch', { method: 'POST' }).catch(() => undefined)}
+            onOpenNotes={() => setView('notes')}
+          />
 
-          <AnimatePresence>
-            {view !== 'home' && (
-              <motion.section
-                key={view}
-                role="region"
-                aria-label={NAV.find((n) => n.id === view)?.label}
-                className="glass absolute bottom-[104px] left-6 right-6 top-1 overflow-hidden lg:left-[104px] lg:right-10"
-                initial={reduce ? { opacity: 0 } : { opacity: 0, y: 40, scale: 0.975 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={reduce ? { opacity: 0 } : { opacity: 0, y: 24, scale: 0.985, transition: { duration: 0.16 } }}
-                transition={{ type: 'spring', stiffness: 240, damping: 30 }}
-              >
-                <button
-                  onClick={() => setView('home')}
-                  aria-label="Close and go back home"
-                  title="Close (Esc)"
-                  className="press absolute right-4 top-4 z-20 grid h-9 w-9 place-items-center rounded-full border border-line-strong bg-bg text-ink-3 hover:text-ink"
+          {!home && (
+            <button
+              onClick={() => {
+                setParkHover(false);
+                setView('home');
+              }}
+              onPointerEnter={() => setParkHover(true)}
+              onPointerLeave={() => setParkHover(false)}
+              aria-label={`Back to ${name}`}
+              title="Back home (Esc)"
+              className="pointer-events-auto absolute left-7 top-2 z-40 h-12 w-12 rounded-full"
+            />
+          )}
+
+          <main className="relative min-h-0 flex-1">
+            <AnimatePresence>
+              {!home && (
+                <motion.section
+                  key="page"
+                  role="region"
+                  aria-label={NAV.find((n) => n.id === view)?.label}
+                  className="panel will-change-[transform,opacity] pointer-events-auto absolute bottom-[104px] left-6 right-6 top-1 overflow-hidden lg:left-[104px] lg:right-10"
+                  initial={reduce ? { opacity: 0 } : { opacity: 0, y: 36, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: 22, scale: 0.985, transition: { duration: 0.18, ease: [0.4, 0, 1, 1] } }}
+                  transition={{ type: 'spring', stiffness: 260, damping: 30, opacity: { duration: 0.22 } }}
                 >
-                  <X size={16} />
-                </button>
-                {view === 'sentry' && <SentryDashboard sentry={a.sentry} onCommand={a.sendCommand} />}
-                {view === 'focus' && <FocusPanel focusState={a.focus} />}
-                {view === 'notes' && <MeetingNotetaker personaColor={a.persona.color} />}
-                {view === 'research' && <ResearchViewer />}
-              </motion.section>
+                  <button
+                    onClick={() => setView('home')}
+                    aria-label="Close and go back home"
+                    title="Close (Esc)"
+                    className="press absolute right-4 top-4 z-20 grid h-9 w-9 place-items-center rounded-full border border-line-strong bg-surface text-ink-3 hover:bg-surface-2 hover:text-ink"
+                  >
+                    <X size={16} />
+                  </button>
+                  <AnimatePresence initial={false} custom={dir}>
+                    <motion.div
+                      key={view}
+                      className="absolute inset-0 will-change-[transform,opacity]"
+                      custom={dir}
+                      variants={reduce ? FADE : PAGE}
+                      initial="enter"
+                      animate="here"
+                      exit="leave"
+                      transition={{ type: 'spring', stiffness: 300, damping: 34, opacity: { duration: 0.24, delay: 0.05 } }}
+                    >
+                      <Suspense fallback={null}>
+                        {view === 'sentry' && <SentryDashboard sentry={a.sentry} onCommand={a.sendCommand} />}
+                        {view === 'focus' && <FocusPanel focusState={a.focus} />}
+                        {view === 'notes' && <MeetingNotetaker personaColor={a.persona.color} />}
+                        {view === 'research' && <ResearchViewer />}
+                      </Suspense>
+                    </motion.div>
+                  </AnimatePresence>
+                </motion.section>
+              )}
+            </AnimatePresence>
+          </main>
+        </div>
+
+        {/* A yes or no he is waiting for. The notch asks; with the notch hidden, this does, on every page. */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-[104px] z-30 mx-auto w-full max-w-[640px] px-6">
+          <AnimatePresence>
+            {a.approval && !islandVisible && (
+              <ApprovalCard
+                key={a.approval.id ?? `${a.approval.tool}:${a.approval.summary}`}
+                approval={a.approval}
+                personaLabel={name}
+                onDecide={a.decideApproval}
+                onExpire={a.dismissApproval}
+              />
             )}
           </AnimatePresence>
-        </main>
+        </div>
 
         <CommandBar
           ref={composerRef}
@@ -315,14 +414,14 @@ function Console() {
           recording={a.meeting.active}
           personaLabel={name}
           onSend={a.sendCommand}
-          suggestions={view === 'home' && a.transcript.length === 0 ? SUGGESTIONS : []}
+          suggestions={home && a.transcript.length === 0 && !(a.approval && !islandVisible) && !a.unreachable ? SUGGESTIONS : NO_SUGGESTIONS}
           onInspect={inspect}
           onDebrief={runDebrief}
-          onHistory={() => setHistoryOpen(true)}
+          onHistory={openHistory}
           historyDisabled={a.transcript.length === 0}
-          onPalette={() => setPaletteOpen(true)}
+          onPalette={openPalette}
         />
-      </div>
+      </motion.div>
 
       <History open={historyOpen} onClose={() => setHistoryOpen(false)} alfred={a} />
       <Facts open={factsOpen} onClose={() => setFactsOpen(false)} personaLabel={name} version={a.factsVersion} />
@@ -360,7 +459,9 @@ function Console() {
             <ProseSkeleton lines={8} />
           </div>
         ) : (
-          <Markdown className="text-[14.5px]">{screen?.analysis || 'Nothing came back from the analysis.'}</Markdown>
+          <Suspense fallback={<ProseSkeleton lines={8} />}>
+            <Markdown className="text-[14.5px]">{screen?.analysis || 'Nothing came back from the analysis.'}</Markdown>
+          </Suspense>
         )}
       </Sheet>
 

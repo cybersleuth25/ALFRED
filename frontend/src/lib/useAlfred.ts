@@ -109,6 +109,19 @@ function applyPersona(name: string, backendColor?: string) {
   else if (backendColor) root.style.setProperty('--accent', backendColor);
 }
 
+const PERSONA_KEY = 'alfred_persona';
+
+/** Who was on duty last time. index.html reads the same key to theme the first paint. */
+function rememberedPersona(): Persona {
+  try {
+    const p = JSON.parse(localStorage.getItem(PERSONA_KEY) || 'null');
+    if (p && PERSONA_ACCENT[p.name]) return { name: p.name, display_name: String(p.display_name || p.name), color: PERSONA_ACCENT[p.name] };
+  } catch {
+    // unreadable or blocked storage: start with Alfred
+  }
+  return { name: 'alfred', display_name: 'Alfred', color: PERSONA_ACCENT.alfred };
+}
+
 interface PersonaPayload {
   name: string;
   display_name: string;
@@ -127,12 +140,16 @@ function toPersona(p: PersonaPayload): Persona {
   };
 }
 
+const OUTAGE_MS = 5000;
+
 /** Everything the console knows about Alfred: the SSE stream plus a few polled endpoints. */
 export function useAlfred() {
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [halted, setHalted] = useState(false);
   const [paused, setPaused] = useState(false);
   const [connected, setConnected] = useState(false);
+  // Only true once he has been out of reach for a while: the first second of every launch isn't an outage
+  const [unreachable, setUnreachable] = useState(false);
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const [nowPlaying, setNowPlaying] = useState<NowPlaying | null>(null);
   const [focus, setFocus] = useState<FocusState | null>(null);
@@ -146,8 +163,7 @@ export function useAlfred() {
   // Bumped whenever what he knows about the user changes, and when he is asked to show it
   const [factsVersion, setFactsVersion] = useState(0);
   const [factsAsked, setFactsAsked] = useState(0);
-  // index.html ships data-persona="alfred" so the first paint is already themed
-  const [persona, setPersona] = useState<Persona>({ name: 'alfred', display_name: 'Alfred', color: PERSONA_ACCENT.alfred });
+  const [persona, setPersona] = useState<Persona>(rememberedPersona);
   const lineId = useRef(0);
   // Outlives a stream reconnect: the notch only reacts to an alert whose id it hasn't seen
   const alertId = useRef(0);
@@ -158,6 +174,11 @@ export function useAlfred() {
   const adoptPersona = useCallback((p: PersonaPayload) => {
     setPersona(toPersona(p));
     applyPersona(p.name, p.color || p.accent_color);
+    try {
+      localStorage.setItem(PERSONA_KEY, JSON.stringify({ name: p.name.toLowerCase(), display_name: p.display_name }));
+    } catch {
+      // storage blocked; the next launch starts as Alfred until the backend answers
+    }
   }, []);
 
   const adoptMeeting = useCallback((m: MeetingStatus) => {
@@ -207,6 +228,7 @@ export function useAlfred() {
     };
     es.onopen = () => {
       setConnected(true);
+      setUnreachable(false);
       // A reconnect means events were missed (often a backend restart): everything shown may be stale
       if (wasOpen) sync();
       wasOpen = true;
@@ -280,6 +302,12 @@ export function useAlfred() {
     };
     return () => es.close();
   }, [adoptPersona, adoptMeeting, sync]);
+
+  useEffect(() => {
+    if (connected) return;
+    const id = window.setTimeout(() => setUnreachable(true), OUTAGE_MS);
+    return () => window.clearTimeout(id);
+  }, [connected]);
 
   // Polled sources
   useEffect(() => {
@@ -415,6 +443,7 @@ export function useAlfred() {
     // a sentence that finished or was cut off can't still be paused
     paused: paused && orbState === 'speaking',
     connected,
+    unreachable,
     transcript,
     nowPlaying,
     focus,

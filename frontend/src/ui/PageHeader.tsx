@@ -5,11 +5,11 @@ import { motion, useReducedMotion } from 'motion/react';
 export default function PageHeader({ title, lede, aside }: { title: string; lede?: string; aside?: ReactNode }) {
   const reduce = useReducedMotion();
   return (
-    <header className="pb-8">
+    <header className="pb-7">
       <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
         <div className="min-w-0">
           <h1 className="text-[34px] font-light leading-[1.1] tracking-[-0.04em] text-ink">{title}</h1>
-          {lede && <p className="mt-2.5 max-w-[60ch] text-[15px] leading-relaxed text-ink-2">{lede}</p>}
+          {lede && <p className="mt-2.5 max-w-[110ch] pr-14 text-[15px] leading-relaxed text-ink-2">{lede}</p>}
         </div>
         {aside}
       </div>

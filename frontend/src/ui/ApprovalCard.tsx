@@ -37,9 +37,14 @@ export default function ApprovalCard({ approval, personaLabel, onDecide, onExpir
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 10, transition: { duration: 0.18 } }}
       transition={{ type: 'spring', stiffness: 260, damping: 26 }}
-      className="slab relative overflow-hidden p-5"
+      className="panel will-change-[transform,opacity] pointer-events-auto relative overflow-hidden p-5"
     >
-      <span className="absolute inset-y-0 left-0 w-[3px] bg-accent" aria-hidden />
+      {/* Time left to answer, running out along the top edge */}
+      <span
+        aria-hidden
+        className="absolute inset-x-0 top-0 h-[2px] origin-left bg-accent transition-transform duration-1000 ease-linear"
+        style={{ transform: `scaleX(${approval.expires_in > 0 ? left / approval.expires_in : 0})` }}
+      />
       <div className="flex items-start gap-4">
         <ShieldCheck size={22} weight="duotone" className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
@@ -47,7 +52,7 @@ export default function ApprovalCard({ approval, personaLabel, onDecide, onExpir
           <p className="mt-1 break-words text-[14px] leading-relaxed text-ink-2">{approval.summary}</p>
           <p className="mt-1 font-mono text-[12px] text-ink-3">
             {approval.tool}
-            {left > 0 && <span className="tnum"> · expires in {left}s</span>}
+            {left > 0 && <span className="tnum">, expires in {left}s</span>}
           </p>
         </div>
       </div>

@@ -13,6 +13,8 @@ interface CoreProps {
   color: string;
   /** Drawn for a thumbnail (the notch): fewer, heavier strokes that survive being scaled down */
   compact?: boolean;
+  /** Out of sight: stop drawing until it's back */
+  asleep?: boolean;
   className?: string;
 }
 
@@ -35,7 +37,7 @@ function rgba(hex: string, a: number) {
  * and moves with its own voice. One canvas, animated outside React, so it costs nothing to
  * the rest of the page. With reduced motion it is redrawn once per state change instead.
  */
-export default function Core({ state, halted, paused, connected, color, compact = false, className = '' }: CoreProps) {
+export default function Core({ state, halted, paused, connected, color, compact = false, asleep = false, className = '' }: CoreProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const live = useRef({ state, halted, paused, connected, color });
   const redraw = useRef<(() => void) | null>(null);
@@ -157,8 +159,8 @@ export default function Core({ state, halted, paused, connected, color, compact 
     };
 
     const frame = (now: number) => {
-      draw(now);
       raf = requestAnimationFrame(frame);
+      if (now - last >= 11) draw(now); // 72 a second is plenty on a faster screen
     };
     const resize = () => {
       // Layout size, not the on-screen box: the notch scales this canvas with a transform, and a
@@ -175,12 +177,12 @@ export default function Core({ state, halted, paused, connected, color, compact 
 
     if (reduce) {
       redraw.current = () => draw(performance.now());
-    } else {
+    } else if (!asleep) {
       raf = requestAnimationFrame(frame);
     }
     // No point animating a tab nobody is looking at
     const onVisibility = () => {
-      if (reduce) return;
+      if (reduce || asleep) return;
       cancelAnimationFrame(raf);
       if (!document.hidden) {
         last = performance.now();
@@ -195,7 +197,7 @@ export default function Core({ state, halted, paused, connected, color, compact 
       document.removeEventListener('visibilitychange', onVisibility);
       redraw.current = null;
     };
-  }, [reduce, compact]);
+  }, [reduce, compact, asleep]);
 
   return <canvas ref={canvasRef} aria-hidden className={`block h-full w-full ${className}`} />;
 }
