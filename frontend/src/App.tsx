@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { AppWindow, ArrowClockwise, Bug, ClockCounterClockwise, Monitor, MoonStars, SpeakerHigh, SpeakerSlash, UserSwitch, X } from '@phosphor-icons/react';
+import { AppWindow, ArrowClockwise, Bug, ClockCounterClockwise, Monitor, MoonStars, SpeakerHigh, SpeakerSlash, UserList, UserSwitch, X } from '@phosphor-icons/react';
 import { DesktopButler } from './components/ButlerMascot';
 import DynamicIsland from './components/DynamicIsland';
 import SentryDashboard from './components/SentryDashboard';
@@ -15,6 +15,7 @@ import CommandBar from './ui/CommandBar';
 import Palette, { type PaletteItem } from './ui/Palette';
 import Orb from './ui/Orb';
 import Sheet from './ui/Sheet';
+import Facts from './ui/Facts';
 import Markdown, { ProseSkeleton } from './ui/Markdown';
 import './index.css';
 
@@ -76,6 +77,13 @@ function Console() {
   const composerRef = useRef<HTMLInputElement>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [factsOpen, setFactsOpen] = useState(false);
+  // "What do you know about me?" opens the list as well as answering
+  const [factsShown, setFactsShown] = useState(a.factsAsked);
+  if (a.factsAsked !== factsShown) {
+    setFactsShown(a.factsAsked);
+    setFactsOpen(true);
+  }
 
   const [screenOpen, setScreenOpen] = useState(false);
   const [screenMode, setScreenMode] = useState<'general' | 'debug'>('general');
@@ -214,6 +222,7 @@ function Console() {
     { id: 'bug', label: 'Find the bug on screen', icon: Bug, run: () => void inspect('debug') },
     { id: 'debrief', label: 'Evening debrief', icon: MoonStars, run: () => void runDebrief() },
     { id: 'history', label: 'Show the conversation so far', icon: ClockCounterClockwise, run: () => setHistoryOpen(true) },
+    { id: 'facts', label: `What ${name} knows about you`, icon: UserList, run: () => setFactsOpen(true) },
     ...PERSONAS.filter((x) => x.id !== a.persona.name.toLowerCase()).map((x) => ({ id: `persona-${x.id}`, label: `Switch to ${x.label}`, icon: UserSwitch, run: () => void a.switchPersona(x.id) })),
     { id: 'mute', label: a.halted ? 'Unmute' : 'Mute and stop talking', icon: a.halted ? SpeakerHigh : SpeakerSlash, run: () => void a.toggleHalt() },
     { id: 'notch', label: islandVisible ? 'Hide the notch' : 'Show the notch', icon: AppWindow, run: toggleIsland },
@@ -316,6 +325,7 @@ function Console() {
       </div>
 
       <History open={historyOpen} onClose={() => setHistoryOpen(false)} alfred={a} />
+      <Facts open={factsOpen} onClose={() => setFactsOpen(false)} personaLabel={name} version={a.factsVersion} />
       <Palette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

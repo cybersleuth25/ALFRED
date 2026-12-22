@@ -4,7 +4,7 @@ import json
 import math
 import numpy as np
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from logger import logger
 from dotenv import load_dotenv
 
@@ -136,6 +136,14 @@ def init_db():
         cursor.execute("ALTER TABLE user_facts ADD COLUMN user_id INTEGER DEFAULT 1")
     except Exception:
         pass  # Column already exists
+    
+    # expires_on: a dated event ("exam on the 28th") stops being a fact once the day is over.
+    # quote: the user's own words a learned fact came from, so they can judge it.
+    for column in ("expires_on TEXT", "quote TEXT"):
+        try:
+            cursor.execute(f"ALTER TABLE user_facts ADD COLUMN {column}")
+        except Exception:
+            pass  # Column already exists
     
     # Add user_id column to semantic_memories if it doesn't exist
     try:
@@ -320,34 +328,39 @@ def log_system_event(level: str, message: str):
     conn.commit()
     conn.close()
 
-def add_user_fact(fact: str):
-    """Adds a permanent fact about the user to memory."""
+def add_user_fact(fact: str, expires_on: str = None, quote: str = None) -> int:
+    """Adds a fact about the user to memory (until expires_on, YYYY-MM-DD, if given). Returns its id."""
     conn = _get_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO user_facts (fact, added_at) VALUES (?, ?)",
-        (fact, datetime.now().isoformat())
+        "INSERT INTO user_facts (fact, added_at, expires_on, quote) VALUES (?, ?, ?, ?)",
+        (fact, datetime.now().isoformat(), expires_on, quote)
     )
+    new_id = cursor.lastrowid
     conn.commit()
     conn.close()
+    return new_id
 
 def get_user_facts() -> list:
-    """Returns a list of dicts for all known facts about the user."""
+    """Returns a list of dicts for all known facts about the user that still hold, oldest first."""
     conn = _get_connection()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT id, fact, added_at FROM user_facts")
+    cursor.execute("SELECT id, fact, added_at, expires_on, quote FROM user_facts "
+                   "WHERE expires_on IS NULL OR expires_on >= ? ORDER BY id", (datetime.now().date().isoformat(),))
     rows = cursor.fetchall()
     conn.close()
-    return [{"id": row["id"], "fact": row["fact"], "added_at": row["added_at"]} for row in rows]
+    return [dict(row) for row in rows]
 
-def delete_user_fact(fact_id: int):
-    """Deletes a fact by its ID."""
+def delete_user_fact(fact_id: int) -> bool:
+    """Deletes a fact by its ID. False if there was none."""
     conn = _get_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM user_facts WHERE id = ?", (fact_id,))
+    deleted = cursor.rowcount > 0
     conn.commit()
     conn.close()
+    return deleted
 
 
 def get_or_create_user(telegram_id: str, display_name: str) -> int:
@@ -636,17 +649,18 @@ def save_conversation_turn(role: str, content: str):
         clear_old_history(keep_last=200)
 
 
-def load_recent_history(n: int = 20) -> list:
+def load_recent_history(n: int = 20, max_age_minutes: float = None) -> list:
     """
-    Loads the last N conversation turns from the database.
+    Loads the last N conversation turns from the database (only those newer than max_age_minutes, if given).
     Returns a list of dicts: [{"role": "user", "content": "..."}]
     """
+    since = (datetime.now() - timedelta(minutes=max_age_minutes)).isoformat() if max_age_minutes else ""
     conn = _get_connection()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT role, content FROM conversation_history ORDER BY id DESC LIMIT ?",
-        (n,)
+        "SELECT role, content FROM conversation_history WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+        (since, n)
     )
     rows = cursor.fetchall()
     conn.close()

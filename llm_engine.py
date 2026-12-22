@@ -23,6 +23,7 @@ import memory_engine
 import shared
 import persona_engine
 import commands
+import fact_learner
 
 # ── Pre-compiled Regex Patterns (compiled once at module load) ──
 _RE_BRIGHTNESS = re.compile(r'(?:set |change )?brightness (?:to |at )?(\d+)')
@@ -127,47 +128,71 @@ def chat(messages, options=None, format=None, smart=False):
 
 
 # --- Instant canned responses (NO LLM call, 0 seconds) ---
-_GREETINGS = {
-    'hello': ["Hey there, {name}! What's up?", "Hello! Good to hear from you, sir. What do you need?", "Hey, {name}! I'm here. What can I do for you?"],
-    'hi': ["Hey! What's on your mind, sir?", "Hi, {name}! I'm all ears.", "Hey there! What do you need?"],
-    'hey': ["Hey hey! What can I help with, sir?", "Hey, {name}! Ready when you are.", "What's up? I'm listening."],
-    'how are you': ["I'm doing great, {name}! Better now that you're here. How about you?", "Honestly? Pretty good, sir. Always happy when we're working together. How are you?", "Can't complain! Well, technically I can, but I won't. How are you doing, {name}?"],
-    'good morning': ["Morning, {name}! Hope you slept well. What are we doing today?", "Good morning! I love a fresh start, sir. What's the plan?", "Morning! Ready to make today awesome, {name}?"],
-    'good evening': ["Evening, {name}! How was your day?", "Good evening, sir! Nice to see you. What do you need?", "Hey, good evening! Hope the day treated you well, {name}."],
-    'good night': ["Night, {name}! Get some rest, you've earned it.", "Good night, sir. I'll keep an eye on things while you sleep.", "Sweet dreams, {name}! I'll be right here when you wake up."],
-    'thank you': ["Anytime, {name}! That's what I'm here for.", "You're welcome, sir! Happy to help.", "Of course! Don't even mention it, {name}.", "Always, sir. It's genuinely my pleasure."],
-    'thanks': ["No problem at all, {name}!", "You got it, sir!", "Anytime! That's what friends are for.", "Happy to help, {name}!"],
-    'what can you do': ["Oh, where do I even start? Weather, reminders, music, file management, web search, journaling, taking screenshots, controlling your desktop, deep research, and honestly just being a great conversationalist, sir.", "A lot, actually! Think of me as your personal assistant who never sleeps and never complains, {name}. Weather, reminders, music, research, you name it."],
-    'who are you': ["I'm Alfred! Your AI companion, sir. Part butler, part best friend, fully dedicated to making your life easier.", "I'm Alfred, {name}. Think of me as the friend who's always available, always helpful, and never borrows money."],
-    # Hindi & Indian English greetings
-    'namaste': ["Namaste {name}! Kaise hain aap? Main aapki kya madad kar sakta hoon?", "Namaste sir! Good to hear from you. What can I do for you today?"],
-    'kaise ho': ["Main bilkul theek hoon {name}! Aap bataiye, aaj kya chal raha hai?", "Sab badiya sir! Aapki seva mein hazir hoon."],
-    'kya haal hai': ["Sab mast hai {name}! Aap bataiye, kya madad chahiye?"],
-    'shukriya': ["Arey koi baat nahi {name}! Hamesha aapki seva mein.", "You are most welcome, sir!"],
-    'dhanyawad': ["Aapka swagat hai {name}! Kabhi bhi kuch bhi chahiye ho, toh batayiye."],
+# {sir} is the persona's honorific, {title} how it formally addresses the user, {me} its own name.
+# Jarvis and Alfred are composed; Friday is relaxed. One shared chirpy set used to make all three
+# sound like the same excitable stranger.
+_CANNED_FORMAL = {
+    'hello': ["Hello, {sir}.", "Hello, {title}."],
+    'hi': ["Hello, {sir}.", "Here, {sir}."],
+    'hey': ["Yes, {sir}?", "Here, {sir}."],
+    'how are you': ["All systems in order, {sir}. Yourself?", "Quite well, {sir}. And you?"],
+    'good morning': ["Good morning, {title}.", "Morning, {sir}."],
+    'good evening': ["Good evening, {title}.", "Evening, {sir}."],
+    'good night': ["Good night, {sir}.", "Sleep well, {sir}. I'll keep watch."],
+    'thank you': ["Of course, {sir}.", "Always, {sir}."],
+    'thanks': ["Of course, {sir}.", "Any time, {sir}."],
+    'what can you do': ["Music, reminders, your calendar, news, web research, files, apps and whatever is on your screen, {sir}. Ask plainly and I'll tell you if I can't."],
+    'who are you': ["{me}, {sir}. I look after your computer, your diary and, where possible, your good sense."],
+    'namaste': ["Namaste, {sir}."],
+    'kaise ho': ["Sab theek hai, {sir}. Aap sunaiye."],
+    'kya haal hai': ["Sab theek hai, {sir}. Aap sunaiye."],
+    'shukriya': ["Koi baat nahi, {sir}."],
+    'dhanyawad': ["Aapka swagat hai, {sir}."],
 }
+_CANNED_CASUAL = {
+    'hello': ["Hey, {sir}.", "Hey {name}."],
+    'hi': ["Hey, {sir}.", "Hey {name}."],
+    'hey': ["Yeah, {sir}?", "I'm here."],
+    'how are you': ["All good here, {sir}. You?", "Running fine. How about you, {name}?"],
+    'good morning': ["Morning, {sir}.", "Morning, {name}."],
+    'good evening': ["Evening, {sir}.", "Evening, {name}."],
+    'good night': ["Night, {sir}. I've got things here.", "Night, {name}."],
+    'thank you': ["Any time, {sir}.", "No problem."],
+    'thanks': ["Any time, {sir}.", "Sure thing."],
+    'what can you do': ["Music, reminders, calendar, news, research, files, apps, and I can read your screen. If I can't do something I'll say so."],
+    'who are you': ["{me}, {sir}. I run things around here."],
+    'namaste': ["Namaste, {sir}."],
+    'kaise ho': ["Sab badhiya, {sir}. Tum batao."],
+    'kya haal hai': ["Sab badhiya, {sir}. Tum batao."],
+    'shukriya': ["Arre, koi baat nahi."],
+    'dhanyawad': ["Koi baat nahi, {sir}."],
+}
+_RE_TRAILING_NAME = re.compile(r"[\s,]+(?:alfred|jarvis|friday)$")
+
 
 def _get_canned_response(prompt: str):
     """Return instant response for common phrases, or None."""
     lower = prompt.lower().strip().rstrip('?!.,')
+    lower = re.sub(r"\bu\b", "you", _RE_TRAILING_NAME.sub("", lower))
     words = lower.split()
-    
+
     # If the user is asking a longer question/command, don't interrupt it with a canned greeting.
     if len(words) > 4:
         return None
-        
-    for key, responses in _GREETINGS.items():
+
+    persona = persona_engine.get_active_persona()
+    table = _CANNED_CASUAL if persona.name == "friday" else _CANNED_FORMAL
+    for key, responses in table.items():
         if lower == key or (lower.startswith(f"{key} ") and len(words) <= 3) or key in words and len(words) <= 3:
-            resp = random.choice(responses)
-            import persona_engine
-            persona = persona_engine.get_active_persona()
-            # Dynamically adapt the response to the persona's title, honorific, and display name
-            resp = resp.replace("Master {name}", persona.get_title(USER_NAME))
-            if "sir" in resp and persona.honorific != "sir":
-                resp = resp.replace("sir", persona.honorific)
-            resp = resp.replace("Alfred", persona.display_name)
-            return resp.format(name=USER_NAME)
+            return random.choice(responses).format(
+                name=USER_NAME, sir=persona.honorific, title=persona.get_title(USER_NAME),
+                me=_spoken_name(persona))
     return None
+
+
+def _spoken_name(persona) -> str:
+    """"J.A.R.V.I.S." is spelled out letter by letter when spoken; say the name."""
+    return persona.name.capitalize()
 
 # --- Semantic Memory Helpers ---
 _TRIVIAL_PATTERNS = {
@@ -176,6 +201,8 @@ _TRIVIAL_PATTERNS = {
     'how are you', 'what can you do', 'who are you', 'yes', 'no', 'sure',
     'go to sleep', 'standby', 'dismissed', 'sleep', 'exit', 'quit',
 }
+
+_RE_CLARIFYING = re.compile(r"\b(?:could|can|would) you (?:please )?(?:clarify|specify)\b", re.IGNORECASE)
 
 def _should_remember(user_msg: str, alfred_response: str) -> bool:
     """Determines if a conversation exchange is worth storing in semantic memory."""
@@ -191,6 +218,9 @@ def _should_remember(user_msg: str, alfred_response: str) -> bool:
         return False
     # Skip error responses
     if 'error' in alfred_response.lower()[:30]:
+        return False
+    # "Could you clarify ...?" means it wasn't understood. Remembering it teaches him to ask again.
+    if _RE_CLARIFYING.search(alfred_response):
         return False
     return True
 
@@ -317,6 +347,9 @@ _TOOL_KEYWORDS = {
     'what is in front': 'analyze_webcam_local'
 }
 
+_SHORTCUT_MAX_WORDS = 14
+_RE_OWN_JOURNAL = re.compile(r"\b(?:my|read|open|show)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:journal|diary)\b|^(?:journal|diary)$")
+
 def _detect_tool_shortcut(prompt: str):
     """Check if the user's query obviously maps to a single tool, bypassing LLM for the tool-call step."""
     lower = prompt.lower()
@@ -326,8 +359,13 @@ def _detect_tool_shortcut(prompt: str):
     # Specific fast paths that contain a generic keyword ('tab', 'briefing') win
     if _RE_CLOSE_TAB.search(lower) or _RE_SWITCH_TAB.search(lower) or any(t in lower for t in commands.CHIEF_OF_STAFF_TRIGGERS):
         return None
+    # A long sentence that happens to contain "journals" or "health" is not a one-word command
+    if len(lower.split()) > _SHORTCUT_MAX_WORDS:
+        return None
     for keyword, tool_name in _TOOL_KEYWORDS.items():
         if _has_keyword(keyword, lower):
+            if tool_name == 'read_journal' and not _RE_OWN_JOURNAL.search(lower):
+                continue
             return tool_name
     return None
 
@@ -490,7 +528,12 @@ Paths: Downloads={user_home}/Downloads/ Documents={user_home}/Documents/ Workspa
 Rules: You are software. Be concise, factual, and think step-by-step in the 'thought' field before acting."""
 
 # --- Conversation History (Persistent across sessions via SQLite) ---
-_conversation_history = memory_engine.load_recent_history(20)
+# Only a conversation still going on: he copies the style and even the sentences of whatever is in
+# here, so last week's chat made him repeat last week's replies. Older things come from memory.
+_HISTORY_MAX_GAP_MIN = 30
+_turn_source = "text"  # where the current turn came from; see generate_response
+_conversation_history = memory_engine.load_recent_history(20, max_age_minutes=_HISTORY_MAX_GAP_MIN)
+_last_turn_at = time.time()
 print(f"[System] Loaded {len(_conversation_history)} conversation turns from previous sessions.")
 _MAX_HISTORY = 20  # Prevent unbounded memory growth
 
@@ -531,8 +574,13 @@ _response_lock = threading.RLock()
 
 def generate_response(prompt: str, tts_callback=None, source: str = "text") -> str:
     """source="voice" for words heard by the microphone (a spoken "confirm" is then owner-checked)."""
+    global _last_turn_at, _turn_source
     with _response_lock:
+        _turn_source = source
         t0 = time.time()
+        if t0 - _last_turn_at > _HISTORY_MAX_GAP_MIN * 60:
+            _conversation_history.clear()
+        _last_turn_at = t0
         core_tools.begin_user_turn()
         confirmation_reply = core_tools.handle_confirmation_reply(prompt, source=source)
         if confirmation_reply is not None:
@@ -983,6 +1031,43 @@ def _reply_forget_person(turn, match):
     return turn.reply(f"I don't have anyone called {name} on record, {p.honorific}.", save_memory=False)
 
 
+_RE_KNOWN_FACTS = re.compile(
+    r"^(?:what (?:all )?(?:do|did) (?:you|u) (?:know|remember|learn)(?: so far)? about me"
+    r"|what (?:have you|you have) (?:learned|learnt|saved|stored) about me|(?:show|tell) me what you know about me"
+    r"|mere baare? mein? kya (?:pata|yaad) hai(?: tumhe| aapko)?)$")
+_RE_FORGET_FACT = re.compile(r"^(?:please )?forget (?:the fact )?(?:that |about |what i (?:said|told you) about )?(?P<what>.+)$")
+_FACTS_SPOKEN = 4
+
+
+def _match_known_facts(turn):
+    return _RE_KNOWN_FACTS.match(turn.lower)
+
+
+def _reply_known_facts(turn, _match):
+    """Says the newest few and opens the full list, where each can be removed."""
+    sir = persona_engine.get_active_persona().honorific
+    facts = [f["fact"].rstrip(". ") for f in memory_engine.get_user_facts()]
+    shared.push_facts(show=True)
+    if not facts:
+        return turn.reply(f"Nothing yet, {sir}. Tell me about yourself and I'll keep what matters.", save_memory=False)
+    newest = facts[::-1][:_FACTS_SPOKEN]
+    said = "; ".join(f[0].lower() + f[1:] if f[:2].istitle() else f for f in newest)
+    more = f" And {len(facts) - len(newest)} more, on your screen." if len(facts) > len(newest) else ""
+    return turn.reply(f"Here is what I have on you, {sir}: {said}.{more}", save_memory=False)
+
+
+def _match_forget_fact(turn):
+    m = _RE_FORGET_FACT.match(turn.lower)
+    return fact_learner.find_fact(m.group("what")) if m else None  # no clear match: the agent asks
+
+
+def _reply_forget_fact(turn, fact):
+    memory_engine.delete_user_fact(fact["id"])
+    shared.push_facts()
+    sir = persona_engine.get_active_persona().honorific
+    return turn.reply(f"Forgotten, {sir}: {fact['fact'].rstrip('. ')}.", save_memory=False)
+
+
 def _reply_who_here(turn, _match):
     # The chat path's system prompt carries room_awareness.context_summary()
     return _chat_path(turn)
@@ -993,6 +1078,8 @@ _PRELUDE_ROUTES = [
     # Before canned replies: "say hi to my brother Rohan" must not become a greeting
     (_match_intro, _reply_intro),
     (_match_forget_person, _reply_forget_person),
+    (_match_known_facts, _reply_known_facts),
+    (_match_forget_fact, _reply_forget_fact),
     (_contains_any(*_WHO_HERE_PHRASES), _reply_who_here),
     (_is_awaiting_study_confirmation, _reply_study_confirmation),
     # Stop first: "stop study mode" contains the start phrase "study mode"
@@ -1075,6 +1162,7 @@ def _reply_schedule_event(turn, _match):
 
 
 _RE_FIRST_PERSON = re.compile(r"^(?:i|i'm|im|i've|ive|we|he|she|they)\b")
+_RE_MY_STATEMENT = re.compile(r"^my \w+(?: \w+)? (?:is|are|was|starts?)\b")  # "my exam is tomorrow"
 
 
 def _hinglish_dates(text: str) -> str:
@@ -1108,6 +1196,8 @@ def _match_calendar_date(turn):
         return None
     if _RE_PAST_OR_MARKET.search(text):
         return None
+    if _RE_MY_STATEMENT.match(text) and not any(sig in text for sig in _CAL_STRONG_SIGNALS):
+        return None  # he is being told something, not asked
     return date_match
 
 
@@ -1877,6 +1967,7 @@ def _record_reply(turn: _Turn, speech: str) -> str:
     p = persona_engine.get_active_persona()
     print(f"\n[{p.display_name} says]: {speech}  ({time.time()-turn.t0:.1f}s)")
     _auto_save_memory(turn.prompt, speech)
+    fact_learner.learn_in_background(turn.prompt, _turn_source)
     return speech
 
 
@@ -1947,22 +2038,59 @@ def _situation_section(user_title: str) -> str:
     return "\nSITUATION (true right now; use it, never read it out as a list):\n" + "\n".join(f"  - {l}" for l in lines)
 
 
+_RE_SAVED_TURN = re.compile(r"^User asked: (?P<said>.*?)\.? Alfred responded: ", re.DOTALL)
+_MEMORY_CLIP = 240
+
+
+def _memory_lines(prompt: str, user_title: str) -> list:
+    """
+    Up to three memories, told as what they are. Of an old exchange only the user's half is given:
+    shown his own old replies, he repeats them. Screen text is OCR and outnumbers everything else
+    seventy to one, so it gets one line at most, and only after real memories.
+    """
+    same = re.sub(r"\W+", " ", prompt.lower()).strip()
+    kept, screen = [], []
+    for m in memory_engine.search_memories(prompt, top_k=12):
+        day = str(m.get("created_at", ""))[:10]
+        text = " ".join(m["content"].split())
+        if m.get("category") == "screen_memory":
+            text = text.removeprefix("Screen content:").strip()
+            screen.append(f"{day}, text seen on the screen (garbled OCR): {text[:_MEMORY_CLIP]}")
+            continue
+        turn = _RE_SAVED_TURN.match(text)
+        if turn:
+            said = turn.group("said")
+            if re.sub(r"\W+", " ", said.lower()).strip() == same or _RE_CLARIFYING.search(text):
+                continue
+            text = f'{user_title} said: "{said}"'
+        kept.append(f"{day}, {text[:_MEMORY_CLIP]}")
+    return (kept[:3] + screen[:1])[:3]
+
+
 def _chat_context_sections(prompt: str, user_title: str) -> str:
-    """Facts, semantic memories and knowledge-graph links for the chat prompt."""
+    """Tasks, facts, semantic memories and knowledge-graph links for the chat prompt."""
     memory_section = ""
     try:
-        relevant_memories = memory_engine.search_memories(prompt, top_k=3)
-        if relevant_memories:
-            mem_lines = "\n".join(f"  - {m['content']}" for m in relevant_memories)
-            memory_section = f"\nRELEVANT MEMORIES (from past interactions):\n{mem_lines}"
+        lines = _memory_lines(prompt, user_title)
+        if lines:
+            memory_section = "\nPOSSIBLY RELATED MEMORIES (ignore any that don't fit):\n" + "\n".join(f"  - {l}" for l in lines)
+    except Exception:
+        pass
+
+    tasks_section = ""
+    try:
+        pending = memory_engine.get_pending_tasks()
+        if pending:
+            tasks_section = "\nPENDING TASKS:\n" + "\n".join(f"  - {t['task']}" for t in pending[:5])
     except Exception:
         pass
 
     facts = memory_engine.get_user_facts()
-    facts_section = ""
     if facts:
-        fact_lines = "\n".join(f"  - {f['fact']}" for f in facts)
+        fact_lines = "\n".join(f"  - {f['fact']}" for f in facts[-40:])
         facts_section = f"\nKNOWN FACTS ABOUT {user_title.upper()}:\n{fact_lines}"
+    else:
+        facts_section = f"\nKNOWN FACTS ABOUT {user_title.upper()}: none recorded."
 
     kg_section = ""
     try:
@@ -1972,7 +2100,7 @@ def _chat_context_sections(prompt: str, user_title: str) -> str:
             kg_section = f"\n{kg_info}"
     except Exception:
         pass
-    return f"{_situation_section(user_title)}{facts_section}{memory_section}{kg_section}{_room_section()}{_presence_section(user_title)}"
+    return f"{_situation_section(user_title)}{tasks_section}{facts_section}{memory_section}{kg_section}{_room_section()}{_presence_section(user_title)}"
 
 
 def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
@@ -1991,19 +2119,43 @@ def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
 {mood_instruction}
 
 INTELLIGENCE & BEHAVIOR GUIDELINES:
-1. Sound like yourself, not like a help page. Answer first, in your own voice. Never open by restating the question or with filler ("Certainly!", "Great question", "Sure, I can help with that"), and never close with a stock offer ("Let me know if...", "How can I assist?", "Is there anything else?").
-1b. Be specific. A good reply contains something only you could say here and now: a figure, a name, a time, a detail from the SITUATION or from what you remember about {user_title}. If you have nothing specific to add, say less; a short exact answer beats a long vague one. Vary how you begin; do not start every reply with the honorific.
+1. Sound like yourself, not like a help page. Answer first, in your own voice. Never open by restating the question or with filler ("Certainly!", "Great question", "Got it", "Understood"), and never close with an offer or a prompt for more ("Let me know if...", "How can I assist?", "Want me to...?", "What are you looking to do?"). When you have answered, stop.
+1b. Be specific only with what you have been given: the SITUATION, PENDING TASKS, KNOWN FACTS and memories below, and this conversation. Never invent anything about {user_title}: no projects, plans, deadlines, habits or past events that are not written there. If asked about their work, plans or past and nothing below covers it, say so plainly and ask one short question ("Nothing on your list. What's due first?"); do not fill the gap with generic advice. A short true answer beats a specific false one. Do not start every reply with the honorific.
+1c. Never claim to have done, changed or stopped anything, and never promise to: nothing you say here has any effect on the computer or on yourself. Told to shut down, go quiet or change how you work, say you can't do that from here; do not play along with "I will stop now".
 2. If asked about facts, technical concepts, or general knowledge, explain clearly and insightfully. If recent verification is required, provide what you know and naturally offer to search the web if desired. Never give robotic cop-out refusals.
 3. {user_title} lives in {os.getenv("ALFRED_USER_LOCATION", "an undisclosed location")}.
-4. The microphone also hears things not meant for you: {user_title} talking to someone else in the room (often naming them: "papa, ...", "bro, ..."), on a phone call, presenting or reading slides aloud, or muttering to themselves, plus random background chatter (e.g. "no no, put it on the left side", "okay I'll message you tonight", "achha theek hai, baad mein baat karte hain", "hmm where did I keep that charger"). For those, reply with EXACTLY "[IGNORE]" and nothing else. Also [IGNORE] these unless {user_title} says your name or asks you something: exclamations and interjections ("damn that was close", "what a beautiful day"), one side of a phone call or chat ("yeah I'll call you back later", "haan haan main aa raha hoon"), and plain statements about their past or plans told to nobody in particular ("I was playing football with the boys", "I skipped breakfast today"). Answer it when it is a question, a request, something said to you by name, {user_title} telling you how they feel or how their day went ("i had a long day at college", "I'm feeling a bit low", "my brain is fried"), or an opinion about a topic worth discussing ("artificial intelligence is so cool").
+4. The microphone also hears things not meant for you: {user_title} talking to someone else in the room (often naming them: "papa, ...", "bro, ..."), on a phone call, presenting or reading slides aloud, or muttering to themselves, plus random background chatter (e.g. "no no, put it on the left side", "okay I'll message you tonight", "achha theek hai, baad mein baat karte hain", "hmm where did I keep that charger"). For those, reply with EXACTLY "[IGNORE]" and nothing else. Do the same for scraps and mishearings: unfinished or meaningless fragments ("the mass general to", "I'm here to...", "was it was early they", "kick it they will"). Never ask for clarification of a scrap; silence is better. Also [IGNORE] these unless {user_title} says your name or asks you something: exclamations and interjections ("damn that was close", "what a beautiful day"), one side of a phone call or chat ("yeah I'll call you back later", "haan haan main aa raha hoon"), and plain statements about their past or plans told to nobody in particular ("I was playing football with the boys", "I skipped breakfast today"). Answer it when it is a question, a request, something said to you by name, {user_title} telling you how they feel or how their day went ("i had a long day at college", "I'm feeling a bit low", "my brain is fried"), or an opinion about a topic worth discussing ("artificial intelligence is so cool").
 4b. If a proper answer needs live information or an action on the computer (web search, news, weather, prices, files, apps, messages, email, calendar, reminders, the screen), reply with EXACTLY "[TOOLS]" and nothing else; a tool-using agent will take over.
 5. This is spoken aloud: one to three sentences, plain words, no lists, no markdown. Have a view when asked for one, and commit to it.
-6. Be situationally aware, like a seasoned chief of staff: use what you know about the room, the time, what {user_title} is doing and what you remember, without being asked. If a guest is present, include them graciously. When it genuinely helps, add one brief, specific suggestion; never pad answers with offers.
-7. You must prepend your response with an emotional mood tag reflecting the context: [MOOD: happy], [MOOD: sad], [MOOD: alert], [MOOD: calm], [MOOD: angry], or [MOOD: thinking].{context}"""
+6. Be situationally aware, like a seasoned chief of staff: use what you know about the room, the time, what {user_title} is doing and what you remember, without being asked. If a guest is present, include them graciously. When it genuinely helps, add one brief suggestion grounded in what you were given; never pad answers with offers.
+7. You must prepend your response with an emotional mood tag reflecting the context: [MOOD: happy], [MOOD: sad], [MOOD: alert], [MOOD: calm], [MOOD: angry], or [MOOD: thinking].{context}
+
+LAST CHECK before you answer: nothing invented about {user_title}; no closing offer; and no promise you can't keep. You cannot change your voice, speed, volume, settings or behaviour from here, so "I will speak more slowly" would be a lie: say you can't change that from here. Nor can you note, record, schedule or prepare anything from here, so don't say you will."""
 
 
 _RE_SENTENCE_END = re.compile(r'[.!?\u2026]["\')\]]*\s+|\n+')
 _RE_NOT_AN_END = re.compile(r'(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|No|e\.g|i\.e)\.|\b[A-Z]\.|(?:^|\s)\d{1,2}\.)$')
+
+
+_RE_STOCK_OFFER = re.compile(
+    r"^(?:(?:so|and|now),?\s+)?(?:how (?:may|can|might) i (?:help|assist|be of (?:help|assistance|service))\b.*"
+    r"|(?:is there )?anything else\b.*|let me know (?:if|how|what|when)\b.*|if you(?:'d like| like| need| want)\b.*\blet me know[.!]?|what (?:can|may) i do for you\b.*"
+    r"|(?:i'm |i am )?(?:always )?(?:ready|here|happy) to (?:help|assist)\b.*)$", re.IGNORECASE | re.DOTALL)
+
+
+# The same offer hung on the end of a real sentence: "...productive; let me know if there's anything"
+_RE_STOCK_TAIL = re.compile(
+    r"\s*[;\u2014\u2013]\s*(?:and |just |do )*let me know if (?:there(?:'s|\u2019s| is) any|you (?:need|want|(?:would|'d|\u2019d) like))[^.!?]*[.!?]?\s*$",
+    re.IGNORECASE)
+
+
+def _drop_stock_offer(text: str) -> str:
+    """The reply without "How may I assist you today?" and the like; the instructions forbid them
+    and the model still adds them. Kept if there is nothing else to say."""
+    text = _RE_STOCK_TAIL.sub(".", text)
+    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+    kept = [x for x in sentences if not _RE_STOCK_OFFER.match(x)]
+    return text if len(kept) == len(sentences) or not kept else " ".join(kept)
 
 
 def _speakable_cut(text: str, opening: bool = False) -> int:
@@ -2060,22 +2212,41 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
         if tts_callback and not sentence_buffer.lstrip().startswith('['):
             cut_at = _speakable_cut(sentence_buffer, opening=not spoke_anything)
             if cut_at:
-                piece = sentence_buffer[:cut_at].strip()
+                piece = _RE_STOCK_TAIL.sub(".", sentence_buffer[:cut_at].strip())
                 sentence_buffer = sentence_buffer[cut_at:]
-                if piece:
+                if piece and not (spoke_anything and _RE_STOCK_OFFER.match(piece)):
                     tts_callback(piece)
                     spoke_anything = True
 
     if "[TOOLS]" in speech:
         return "[TOOLS]"  # handed to the agent; never spoken
-    if sentence_buffer.strip() and tts_callback:
-        tts_callback(sentence_buffer.strip())
+    if speech.strip().startswith("[IGNORE]"):
+        return "[IGNORE]"
+    # Sometimes tacked onto the end of a real answer, and then read aloud
+    speech = speech.replace("[IGNORE]", "")
+    sentence_buffer = sentence_buffer.replace("[IGNORE]", "")
+    tail = _RE_STOCK_TAIL.sub(".", sentence_buffer.strip())
+    if tail and tts_callback and not (spoke_anything and _RE_STOCK_OFFER.match(tail)):
+        tts_callback(tail)
 
-    speech = speech.strip()
+    speech = _drop_stock_offer(speech.strip())
     if not speech:
         speech = "I'm ready to assist."
         if tts_callback: tts_callback(speech)
     return speech
+
+
+def _chat_with_fallback(client, model_name: str, messages: list, tts_callback, spoken: list) -> str:
+    """The smart model, or at once the fast one if it is over its per-minute allowance. The
+    client's own retry would sit silently waiting for the allowance to refill."""
+    try:
+        return _stream_chat_reply(shared.without_retries(client), model_name, messages, tts_callback)
+    except Exception as e:
+        fast_client, fast_model = shared.get_brain()
+        if spoken or fast_model == model_name:
+            raise
+        print(f"[Chat-path] {model_name} unavailable ({type(e).__name__}), using {fast_model}.")
+        return _stream_chat_reply(fast_client, fast_model, messages, tts_callback)
 
 
 def _chat_path(turn: _Turn) -> str:
@@ -2085,9 +2256,14 @@ def _chat_path(turn: _Turn) -> str:
     client, model_name = shared.get_brain(smart=True)
     chat_system = _build_chat_system_prompt(turn.prompt, model_name)
     messages = [{'role': 'system', 'content': chat_system}] + _conversation_history[-12:]
+    spoken = []
+
+    def say(piece):
+        spoken.append(piece)
+        turn.tts_callback(piece)
 
     try:
-        speech = _stream_chat_reply(client, model_name, messages, turn.tts_callback)
+        speech = _chat_with_fallback(client, model_name, messages, say if turn.tts_callback else None, spoken)
         if speech == "[TOOLS]":
             print("[Chat-path] Needs tools, handing over to the agent.")
             _conversation_history.pop()
@@ -2100,8 +2276,12 @@ def _chat_path(turn: _Turn) -> str:
             return "[IGNORE]"
     except Exception as e:
         print(f"[System Error] Chat failed: {e}")
-        speech = "I'm here to help."
-        if turn.tts_callback: turn.tts_callback(speech)
+        if spoken:
+            speech = " ".join(spoken)  # cut off part-way; what was said stands
+        else:
+            honorific = persona_engine.get_active_persona().honorific
+            speech = f"I can't reach the language model just now, {honorific}. Try me again in a minute."
+            if turn.tts_callback: turn.tts_callback(speech)
 
     return _record_reply(turn, speech)
 

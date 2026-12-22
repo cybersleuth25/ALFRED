@@ -143,6 +143,9 @@ export function useAlfred() {
   const [alert, setAlert] = useState<NotchAlert | null>(null);
   const [caption, setCaption] = useState('');
   const [health, setHealth] = useState<Health | null>(null);
+  // Bumped whenever what he knows about the user changes, and when he is asked to show it
+  const [factsVersion, setFactsVersion] = useState(0);
+  const [factsAsked, setFactsAsked] = useState(0);
   // index.html ships data-persona="alfred" so the first paint is already themed
   const [persona, setPersona] = useState<Persona>({ name: 'alfred', display_name: 'Alfred', color: PERSONA_ACCENT.alfred });
   const lineId = useRef(0);
@@ -262,6 +265,10 @@ export function useAlfred() {
             break;
           case 'meeting':
             adoptMeeting(data.value as MeetingStatus);
+            break;
+          case 'facts':
+            setFactsVersion((n) => n + 1);
+            if (data.value === 'show') setFactsAsked((n) => n + 1);
             break;
           case 'approval':
             setApproval((data.value as PendingApproval | null) ?? null);
@@ -418,6 +425,8 @@ export function useAlfred() {
     alert,
     caption,
     health,
+    factsVersion,
+    factsAsked,
     persona,
     switchPersona,
     toggleHalt,

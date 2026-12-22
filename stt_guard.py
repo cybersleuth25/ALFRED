@@ -8,16 +8,26 @@ Alfred then answers them and appears to talk to himself. Everything here is pure
 """
 import os
 import re
+from difflib import SequenceMatcher
 
 MIN_SPEECH_RMS = int(os.getenv("STT_MIN_SPEECH_RMS", "300"))  # 16-bit PCM; quiet room ≈ 50–200
 NO_SPEECH_PROB_MAX = 0.6
 AVG_LOGPROB_MIN = -1.0
+
+# Names Whisper would otherwise misspell, plus a few Hinglish words: without them it writes
+# Hinglish in Urdu script, which _allowed_script drops. Never describe the audio here: Whisper treats the prompt as
+# earlier speech and reads it back on unclear audio, so descriptive wording in it ("Indian English
+# accents, Spotify song titles") comes out as a command and gets answered.
+_CALL_NAMES = ("Alfred", "Jarvis", "Friday")
+_OTHER_NAMES = ("Mihir", "Chikkamagaluru")
+_HINGLISH_HINT = ("accha", "theek hai", "batao")
+WHISPER_PROMPT = ", ".join(_CALL_NAMES + _OTHER_NAMES + _HINGLISH_HINT) + "."
 _HALLUCINATION_PHRASES = {
     "thank you", "thank you very much", "thanks", "thanks for watching", "thank you for watching",
     "please subscribe", "subscribe", "like and subscribe", "bye", "bye bye", "goodbye", "you",
     "okay", "ok", "hmm", "uh", "um", "so", "yeah", "oh", "the end",
     "im going to go to the next slide", "next slide", "see you next time", "see you in the next video",
-    "subtitles by the amaraorg community",
+    "subtitles by the amaraorg community", "aplausos", "applause",
 }
 
 
@@ -53,11 +63,33 @@ def _allowed_script(text: str) -> bool:
     return ok / len(letters) >= 0.8
 
 
+def is_prompt_echo(words: list) -> bool:
+    """Nothing but (roughly) words from our own prompt. A lone "Jarvis" and "theek hai, Jarvis" are
+    kept, because people say those; your own name or city with nothing else is not a command."""
+    def near(word, names):
+        return any(SequenceMatcher(None, word, n.lower()).ratio() >= 0.8 for n in names)
+    if len(words) >= 2 and all(near(w, _CALL_NAMES) for w in words):
+        return True
+    hint = tuple(" ".join(_HINGLISH_HINT).split())
+    return any(near(w, _OTHER_NAMES) for w in words) and all(
+        near(w, _CALL_NAMES + _OTHER_NAMES + hint) for w in words
+    )
+
+
+def is_stuck_loop(words: list) -> bool:
+    """The same word four times running. Short words are exempt: people do say "no no no no"
+    and "stop stop stop stop"."""
+    return any(len(words[i]) >= 5 and len(set(words[i:i + 4])) == 1 for i in range(len(words) - 3))
+
+
 def is_whisper_hallucination(text: str, segments=None, rms: float = float("inf")) -> bool:
     """True when a Whisper transcript is almost certainly not something the user said."""
     norm = re.sub(r"[^\w\s]", "", (text or "").lower()).strip()
     norm = re.sub(r"\s+", " ", norm)
     if not norm or not _allowed_script(text):
+        return True
+    words = norm.split()
+    if is_prompt_echo(words) or is_stuck_loop(words):
         return True
 
     nsp = alp = None

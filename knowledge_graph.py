@@ -11,6 +11,7 @@ Provides:
   4. Context-aware knowledge retrieval for sub-agents.
 """
 
+import re
 import os
 import json
 import time
@@ -183,7 +184,10 @@ def query_knowledge_summary(query: str) -> str:
 
     matched_nodes = []
     for n in nodes:
-        if n["name"].lower() in query_lower:
+        # Extracted "concepts" are words like "Here", "Today" and "Book"; their links say nothing
+        if str(n["entity_type"]).lower() == "concept":
+            continue
+        if re.search(rf"\b{re.escape(n['name'].lower())}\b", query_lower):
             matched_nodes.append(n)
 
     if not matched_nodes:

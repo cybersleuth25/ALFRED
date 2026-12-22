@@ -716,6 +716,29 @@ async def api_delete_routine(routine_id: int):
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
+@app.get('/api/facts')
+async def api_facts():
+    """Everything he has learned about the user, newest first."""
+    import memory_engine
+    return JSONResponse({"facts": memory_engine.get_user_facts()[::-1]})
+
+@app.post('/api/facts')
+async def api_add_fact(req: Request):
+    """Puts a fact back after Undo, or adds one by hand."""
+    import memory_engine
+    data = await req.json()
+    fact = " ".join(str(data.get("fact") or "").split())
+    if not fact or len(fact) > 300:
+        return JSONResponse({"error": "fact must be 1 to 300 characters"}, status_code=400)
+    new_id = memory_engine.add_user_fact(fact, expires_on=data.get("expires_on") or None, quote=data.get("quote") or None)
+    return JSONResponse({"success": True, "id": new_id})
+
+@app.delete('/api/facts/{fact_id}')
+async def api_delete_fact(fact_id: int):
+    """Forgets one fact for good."""
+    import memory_engine
+    return JSONResponse({"success": memory_engine.delete_user_fact(fact_id)})
+
 @app.post('/api/routines/generate')
 async def api_generate_routine(req: Request):
     """Uses LLM to compile natural language into a structured routine."""

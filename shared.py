@@ -137,6 +137,13 @@ class _BrainClient:
         return getattr(self._inner, name)
 
 
+def without_retries(client):
+    """The same client, failing at once on a rate limit instead of sleeping until it clears."""
+    if isinstance(client, _BrainClient):
+        return _BrainClient(client._inner.with_options(max_retries=0))
+    return client
+
+
 # Clients
 local_client = None
 remote_client = None
@@ -179,6 +186,10 @@ def push_log(message: str, author: str = "System"):
 def push_caption(message: str):
     """Pushes a string to the UI to be rendered as 3D particle text."""
     event_queue.put({"type": "caption", "value": message})
+
+def push_facts(show: bool = False):
+    """What he knows about the user changed; show=True also opens the list in the console."""
+    event_queue.put({"type": "facts", "value": "show" if show else "changed"})
 
 def push_reminder(text: str):
     """A reminder has come due: the notch peeks with its text (and the desktop butler steps out)."""

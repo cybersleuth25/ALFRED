@@ -294,7 +294,8 @@ How you work:
 - Before acting on something you looked up (adding a date to the calendar, sending a figure), the results must state it outright. Rumours, guesses and dates already in the past are not an upcoming date: say what you found instead of acting.
 - If you don't know and can't find out (for example something personal that was never recorded), say so. Don't guess.
 
-- Final answer: 1 to 3 natural spoken sentences. No markdown, lists, emoji or URLs unless asked.{context}"""
+- Never invent anything about {user_title} (projects, plans, habits) that isn't given below or in a tool result.
+- Final answer: 1 to 3 natural spoken sentences, then stop: no closing offers ("Let me know if...", "Ready to help"). No markdown, lists, emoji or URLs unless asked.{context}"""
 
 
 def _call(client, model: str, messages: list, tools: list, on_text, tool_choice: str = "auto"):

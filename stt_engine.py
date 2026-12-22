@@ -103,7 +103,7 @@ def _get_groq_client():
     return _groq_client
 
 
-from stt_guard import MIN_SPEECH_RMS, audio_rms as _audio_rms, is_whisper_hallucination
+from stt_guard import MIN_SPEECH_RMS, WHISPER_PROMPT, audio_rms as _audio_rms, is_whisper_hallucination
 
 
 def _transcribe_with_groq(audio) -> str:
@@ -126,17 +126,12 @@ def _transcribe_with_groq(audio) -> str:
         bio.name = "speech.wav"
         
         model_name = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
-        prompt = (
-            "Voice commands for personal AI assistant ALFRED / JARVIS. User is Master Mihir in Chikkamagaluru, India. "
-            "Accurately transcribes technical terms, code snippets, Indian English accents, Hindi, Hinglish, Spotify song titles, "
-            "calendar events, emails, system commands, and conversational dialogue."
-        )
         
         t0 = time.time()
         resp = client.audio.transcriptions.create(
             file=("speech.wav", bio.getvalue()),
             model=model_name,
-            prompt=prompt,
+            prompt=WHISPER_PROMPT,
             temperature=0.0,
             response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
         )

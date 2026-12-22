@@ -26,6 +26,9 @@ def mock_connect(database, *args, **kwargs):
 
 sqlite3.connect = mock_connect
 
+# A background learner would outlive the test that started it; test_fact_learner calls it directly
+os.environ["ALFRED_LEARN_FACTS"] = "false"
+
 # Now we can safely import shared and memory_engine, knowing their on-load
 # actions (like init_db() and _init_faiss()) will run on the test database.
 import shared

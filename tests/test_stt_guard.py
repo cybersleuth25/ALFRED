@@ -33,6 +33,21 @@ def test_stock_phrase_dropped_when_quiet_or_unsure_but_kept_when_clear():
     assert not is_whisper_hallucination("Thank you.", seg(nsp=0.02, lp=-0.1), LOUD)
 
 
+def test_own_prompt_read_back_is_dropped():
+    # 2026-12-22: he heard this and answered with a lecture on Indian English
+    assert is_whisper_hallucination("Indian English, Sotify, Sotify, Sotify, Sotify.", seg(), LOUD)
+    assert is_whisper_hallucination(stt_guard.WHISPER_PROMPT, seg(), LOUD)
+    assert is_whisper_hallucination("Mihir, Chikmagaluru.", seg(), LOUD)
+    assert is_whisper_hallucination("Chikmagaluru.", seg(), LOUD)
+    assert is_whisper_hallucination("Aplausos", seg(nsp=0.0, lp=-0.88), LOUD)  # measured on plain noise
+
+
+def test_names_and_repeats_in_real_speech_are_kept():
+    for text in ["Jarvis", "Friday", "Hey Jarvis", "theek hai, Jarvis", "accha batao", "Spotify", "open Spotify", "Any news on Chikkamagaluru?", "Alfred, play Spotify",
+                 "stop stop stop stop", "no no no no", "remind me on Friday"]:
+        assert not is_whisper_hallucination(text, seg(), LOUD), text
+
+
 def test_speech_rms_ignores_trailing_silence():
     rng = np.random.default_rng(0)
     speech = rng.normal(0, 3000, 16000 // 2)      # 0.5 s of speech

@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [ROOT, HERE]
 
+os.environ["ALFRED_LEARN_FACTS"] = "false"
 import eval_harness  # noqa: E402
 
 DEFAULT_CATS = ("chit_chat", "background_speech", "agent")

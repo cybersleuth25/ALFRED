@@ -316,3 +316,19 @@ def test_calendar_revoked_token_reports_reauth(monkeypatch, tmp_path, capsys):
 
     os.utime(token, (1, 1))  # re-auth rewrites token.json, which clears the error
     assert calendar_tools._known_auth_error() is None
+
+
+# ── Learned facts ──
+
+def test_facts_api_lists_deletes_and_restores(client, web_app):
+    import memory_engine
+    auth = {"X-Alfred-Token": web_app.SESSION_TOKEN}
+    fid = memory_engine.add_user_fact("Has a cat named Miso.", quote="I have a cat")
+    fact = client.get("/api/facts").json()["facts"][0]
+    assert fact["id"] == fid and fact["quote"] == "I have a cat"
+    assert client.delete(f"/api/facts/{fid}").status_code == 403  # needs the session token
+    assert client.delete(f"/api/facts/{fid}", headers=auth).json() == {"success": True}
+    assert memory_engine.get_user_facts() == []
+    assert client.post("/api/facts", json=fact, headers=auth).status_code == 200
+    assert memory_engine.get_user_facts()[0]["quote"] == "I have a cat"
+    assert client.post("/api/facts", json={"fact": " "}, headers=auth).status_code == 400

@@ -41,6 +41,7 @@ STANDBY_PHRASES = [
 ]
 
 EXIT_PHRASES = [
+    'shut yourself down', 'shut your self down', 'shut ur self down', 'turn yourself off',
     'exit completely', 'shut down the system', 'kill protocol', 'exit', 'quit',
     'goodbye', 'stop', 'shutdown', 'band kar do', 'system band karo', 'alvida'
 ]
