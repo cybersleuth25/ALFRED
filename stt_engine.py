@@ -11,6 +11,7 @@ Uses a TWO-STAGE approach to eliminate false triggers from background noise:
                         Only activates AFTER the wake word is confirmed.
 """
 
+import concurrent.futures
 import os
 import re
 import sys
@@ -99,6 +100,8 @@ def _get_groq_client():
             try:
                 import groq
                 # No silent retries: they waited out the rate limit, ten seconds and more, while you stood there
+                if hasattr(shared.http_client(), "event_hooks"):
+                    shared.http_client().event_hooks = {"request": [], "response": [_note_allowance]}
                 _groq_client = groq.Groq(api_key=api_key, max_retries=0, timeout=10, http_client=shared.http_client())
             except Exception as e:
                 print(f"[STT] Groq client initialization failed: {e}")
@@ -153,7 +156,73 @@ def _confidence(resp):
     return segments, (sum(values) / len(values) if values else 0.0)
 
 
-def _transcribe_with_groq(audio, known_speech: bool = False, second_opinion: bool = True) -> str:
+def _ask_whisper(audio, reply: str) -> tuple:
+    """(answer, model), or (None, "") if every model is out of allowance."""
+    client = _get_groq_client()
+    wav = audio.get_wav_data(convert_rate=16000, convert_width=2)
+    for model_name in _groq_models():
+        try:
+            return client.audio.transcriptions.create(
+                file=("speech.wav", wav),
+                model=model_name,
+                prompt=whisper_prompt(reply),
+                # Always told English. Hindi then comes out in Latin letters ("accha suno, aaj mera..."), which is what
+                # the commands expect; left to guess, it took unclear English for Greek, Korean and Indonesian.
+                language="en",
+                temperature=0.0,
+                response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
+            ), model_name
+        except Exception as e:
+            if getattr(e, "status_code", None) != 429:
+                raise
+            _rest(model_name, e)
+    return None, ""
+
+
+def _his_last_words() -> str:
+    return voice_engine.recently_spoken() if time.time() - voice_engine.get_last_spoken_time() < 180 else ""
+
+
+_left_today = {}            # model -> transcriptions Groq says are left
+
+
+def _note_allowance(response):
+    """Every answer from Groq says how many are left of the hundred a day."""
+    if "/audio/transcriptions" in str(response.request.url):
+        left = response.headers.get("x-ratelimit-remaining-requests", "")
+        if left.isdigit():
+            _left_today[next(iter(_groq_models()), "")] = int(left)
+
+
+class _HeadStart:
+    """
+    Transcribes what you said as soon as you pause, instead of after the 0.7 s that make sure you have finished: by
+    then the text is nearly there. If you were only taking a breath, that transcription is thrown away, so it is
+    tried at most twice for one sentence and not at all when the day's allowance is getting low.
+    """
+    KEEP_BACK = 20
+
+    def __init__(self):
+        self.job, self.tries = None, 0
+
+    def __call__(self, pcm: bytes):
+        self.job = None
+        left = _left_today.get(next(iter(_groq_models()), None))
+        if self.tries >= 2 or left is None or left <= self.KEEP_BACK or not _get_groq_client():
+            return
+        self.tries += 1
+        self.job = concurrent.futures.Future()
+        threading.Thread(target=self._run, args=(self.job, sr.AudioData(pcm, 16000, 2), _his_last_words()), daemon=True, name="HeadStart").start()
+
+    @staticmethod
+    def _run(job, audio, reply):
+        try:
+            job.set_result(_ask_whisper(audio, reply))
+        except Exception as e:
+            job.set_exception(e)
+
+
+def _transcribe_with_groq(audio, known_speech: bool = False, second_opinion: bool = True, head_start=None) -> str:
     """
     Transcription with Groq's Whisper (0.3-0.4 s).
     Supports English, Hindi, and Hinglish with extreme speed and acoustic precision.
@@ -171,36 +240,18 @@ def _transcribe_with_groq(audio, known_speech: bool = False, second_opinion: boo
         print(f"[STT] Too quiet to be speech (rms {rms:.0f}); skipped.")
         return ""
     try:
-        import io
-        wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
-        bio = io.BytesIO(wav_bytes)
-        bio.name = "speech.wav"
-        
         t0 = time.time()
-        reply = voice_engine.recently_spoken() if time.time() - voice_engine.get_last_spoken_time() < 180 else ""
+        reply = _his_last_words()
         hints = names_in(reply)
 
-        def ask(model):
-            return client.audio.transcriptions.create(
-                file=("speech.wav", bio.getvalue()),
-                model=model,
-                prompt=whisper_prompt(reply),
-                # Always told English. Hindi then comes out in Latin letters ("accha suno, aaj mera..."), which is what
-                # the commands expect; left to guess, it took unclear English for Greek, Korean and Indonesian.
-                language="en",
-                temperature=0.0,
-                response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
-            )
-
         resp = None
-        for model_name in _groq_models():
+        if head_start:
             try:
-                resp = ask(model_name)
-                break
+                resp, model_name = head_start.result(timeout=10)
             except Exception as e:
-                if getattr(e, "status_code", None) != 429:
-                    raise
-                _rest(model_name, e)
+                print(f"[STT] The head start failed ({type(e).__name__}); asking again.")
+        if resp is None:
+            resp, model_name = _ask_whisper(audio, reply)
         if resp is None:
             last_groq_error = "RateLimitError"
             return ""
@@ -267,6 +318,7 @@ FOCUS_SYNONYMS = [
 VOSK_RATE = 16000
 VOSK_CHUNK = 1600  # 100 ms at 16 kHz
 ECHO_TAIL = 0.35   # seconds his voice lingers in the room (and in a Bluetooth link) after he stops
+_LONGEST = 25.0    # seconds you may talk in one go
 _LEAD_IN = 0.5     # seconds before that which are kept too, if you were already talking
 
 
@@ -712,12 +764,13 @@ def listen_for_command() -> str:
     started = time.time()
     while voice_engine.is_speaking() and time.time() - started < 10:
         time.sleep(0.05)
+    early = _HeadStart()
     try:
         ear, lead_in = _open_ear()
         print("\n[Alfred is listening... (English & Hindi enabled)]")
         pcm = speech_detector.record_utterance(
             _unless_muted(lambda n: ear.read(n, exception_on_overflow=False)), speech_detector.SpeechDetector(),
-            lead_in=lead_in, start_timeout=15, pause=_PAUSE_SECONDS, give_up=voice_engine.is_speaking)
+            lead_in=lead_in, start_timeout=15, pause=_PAUSE_SECONDS, give_up=voice_engine.is_speaking, max_seconds=_LONGEST, on_pause=early)
         _ear_used_at = time.time()
     except _Muted:
         close_ear()
@@ -733,7 +786,8 @@ def listen_for_command() -> str:
     latency_trace.start_turn(_PAUSE_SECONDS)
     voice_engine.get_ready()
 
-    text = _transcribe_with_groq(audio, known_speech=True)
+    cut_short = len(pcm) >= (_LONGEST - 0.1) * 32000        # he stopped you, not a pause: the head start hasn't all of it
+    text = _transcribe_with_groq(audio, known_speech=True, head_start=None if cut_short else early.job)
     if not text and last_groq_error:
         text = _transcribe_elsewhere(audio)
     if text and lead_in and pcm.startswith(lead_in):

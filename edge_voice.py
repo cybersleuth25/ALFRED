@@ -96,7 +96,7 @@ def get_ready():
     _get_loop().call_soon_threadsafe(start)
 
 
-async def _speak(text: str, voice: str, rate: str, pitch: str) -> bytes:
+async def _speak(text: str, voice: str, rate: str, pitch: str, on_audio=None) -> bytes:
     request = Communicate(text, voice, rate=rate, pitch=pitch)      # checks the settings and escapes the text
     parts = list(request.texts)
     await _hang_up_stale()
@@ -110,6 +110,8 @@ async def _speak(text: str, voice: str, rate: str, pitch: str) -> bytes:
                 if message.type == aiohttp.WSMsgType.BINARY:
                     header = int.from_bytes(message.data[:2], "big")
                     audio += message.data[2 + header:]
+                    if on_audio and len(message.data) > 2 + header:
+                        on_audio(message.data[2 + header:])
                 elif message.type == aiohttp.WSMsgType.TEXT and "Path:turn.end" in message.data:
                     break
             else:
@@ -125,7 +127,7 @@ async def _speak(text: str, voice: str, rate: str, pitch: str) -> bytes:
     return bytes(audio)
 
 
-async def clip(text: str, voice: str, rate: str, pitch: str, timeout: float = 6.0) -> bytes:
-    """The spoken text as mp3. Call it from any event loop."""
-    job = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_speak(text, voice, rate, pitch), timeout), _get_loop())
+async def clip(text: str, voice: str, rate: str, pitch: str, timeout: float = 6.0, on_audio=None) -> bytes:
+    """The spoken text as mp3. Call it from any event loop. on_audio gets each piece as it comes, on this module's thread."""
+    job = asyncio.run_coroutine_threadsafe(asyncio.wait_for(_speak(text, voice, rate, pitch, on_audio), timeout), _get_loop())
     return await asyncio.wrap_future(job)

@@ -646,6 +646,10 @@ def run(prompt: str, history: list, persona, user_title: str, context: str = "",
     return _Job(prompt, messages, active, persona, client, model, must_act, pc).work(tts_callback)
 
 
+working = False             # a request is being worked on (alfred.first_words says so if it takes a while)
+asked_to_wait = False       # "One moment, sir" has been said for it
+
+
 class _Job:
     """One request being worked on. Kept whole while it waits for an approval, so it can carry on afterwards."""
 
@@ -725,9 +729,10 @@ class _Job:
                 tried.discard(model)
 
     def _say_wait(self, speaker):
-        if not speaker.spoken and not getattr(self, "said_wait", False):
+        global asked_to_wait
+        if not speaker.spoken and not asked_to_wait:
             speaker.say(f"One moment, {self.persona.honorific}.")
-            self.said_wait = True
+            asked_to_wait = True
 
     # ── the tools ──
 
@@ -780,6 +785,14 @@ class _Job:
     # ── the loop ──
 
     def work(self, tts_callback):
+        global working, asked_to_wait
+        working, asked_to_wait = True, False
+        try:
+            return self._work(tts_callback)
+        finally:
+            working = False
+
+    def _work(self, tts_callback):
         from tools import core_tools
         speaker = _Speaker(tts_callback)
         final = ""

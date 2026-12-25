@@ -15,6 +15,7 @@ RATE = 16000
 WINDOW = 512                    # samples per decision (32 ms): what the model was trained on
 _CONTEXT = 64
 START, KEEP = 0.5, 0.35         # surer to begin than to carry on, so a trailing word isn't cut off
+EARLY = 0.3                     # seconds of quiet after which they may well have finished
 ALREADY_TALKING = 0.25      # a voice found this soon (seconds) had started before the recording did
 
 _session = None
@@ -65,7 +66,8 @@ class SpeechDetector:
 
 
 def record_utterance(read, speech, *, start_timeout: float, pause: float, max_seconds: float = 25.0,
-                     before: bytes = b"", lead_in: bytes = b"", preroll: float = 0.6, min_speech: float = 0.16, give_up=None):
+                     before: bytes = b"", lead_in: bytes = b"", preroll: float = 0.6, min_speech: float = 0.16, give_up=None,
+                     on_pause=None):
     """
     Wait for someone to speak and return everything they said (16-bit mono), or None if nobody did.
 
@@ -74,6 +76,8 @@ def record_utterance(read, speech, *, start_timeout: float, pause: float, max_se
     before    sound already heard that belongs to it (the name that woke him); recording starts at once
     lead_in   sound from just before; only kept if someone is already talking when the recording starts
     give_up   called now and then; True ends the wait
+    on_pause  called with everything so far as soon as they fall quiet (EARLY), and again if they go on and stop once more:
+              when the pause turns out to be the end, the last call had all of it
     A click or a cough is shorter than min_speech and doesn't count as an utterance.
     """
     step = WINDOW / RATE
@@ -81,6 +85,7 @@ def record_utterance(read, speech, *, start_timeout: float, pause: float, max_se
     recent = collections.deque(maxlen=5)
     taken = [before] if before else []
     talking, voiced, quiet, waited, length = bool(before), 0.0, 0.0, 0.0, 0.0
+    told = 0.0              # how much speech the last on_pause had in it
     while True:
         window = read(WINDOW)
         probability = speech(window)
@@ -103,9 +108,13 @@ def record_utterance(read, speech, *, start_timeout: float, pause: float, max_se
             quiet = 0.0
         else:
             quiet += step
+        if on_pause and quiet >= EARLY and voiced >= min_speech and voiced - told > 0.1:      # a crackle since then is nothing new
+            on_pause(b"".join(taken))
+            told = voiced
         if quiet >= pause or length >= max_seconds:
             if voiced >= min_speech or before:
                 return b"".join(taken)
             talking = False
+            told = 0.0
             lead.clear()
             recent.clear()

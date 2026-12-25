@@ -2782,7 +2782,7 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
         model=model_name,
         messages=messages,
         stream=True,
-        **({"timeout": 2.5} if model_name == HEART_MODEL else {}),     # then the quick one answers instead
+        **({"timeout": HEART_PATIENCE} if model_name == HEART_MODEL else {}),     # then the quick one answers instead
         temperature=0.8,    # lower, and he says the same thing to everything
         max_tokens=256      # Ample room for thoughtful, complete sentences
     )
@@ -2966,6 +2966,7 @@ def _is_one_of(said: str, readings: list) -> bool:
 
 
 HEART_MODEL = os.getenv("ALFRED_HEART_MODEL", "gemini-flash-lite-latest")
+HEART_PATIENCE = 1.8        # seconds; it usually begins within 0.8, and one that is late comes very late
 _personal_at = 0.0
 
 

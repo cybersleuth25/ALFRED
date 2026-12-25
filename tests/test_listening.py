@@ -202,6 +202,7 @@ def test_only_the_first_clip_of_an_utterance_is_hedged(tmp_path, monkeypatch):
     monkeypatch.setattr(ve, "AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(ve, "TTS_ENGINE", "edge")
     monkeypatch.setattr(ve, "EDGE_HEDGE", True)
+    monkeypatch.setattr(ve, "STREAM_OPENING", False)
     ve._stop_flag.clear()
     hedged, plain = [], []
 

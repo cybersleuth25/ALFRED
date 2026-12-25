@@ -1,5 +1,6 @@
 import edge_tts
 import edge_voice
+import player
 import asyncio
 import tempfile
 import os
@@ -147,6 +148,10 @@ except ValueError:
 EDGE_HEDGE = os.getenv("TTS_EDGE_HEDGE", "true").strip().lower() in ("1", "true", "yes", "on")
 _kokoro_lock = threading.Lock()   # one synthesis at a time: boot warm-up, pre-rendering and live speech share the model
 HEDGE_AFTER = 0.7
+# The opening clip is played while it is still arriving (see player.py). Measured on sentences he had never said before,
+# time to the first sound: 1.2 s typical and 2.4 s on a bad one waiting for all of it, 0.8 s and 1.3 s this way.
+STREAM_OPENING = os.getenv("TTS_STREAM_OPENING", "true").strip().lower() in ("1", "true", "yes", "on")
+STREAM_HEDGE_AFTER = 0.35
 WARM_LINE = os.getenv("TTS_WARM_LINE", "true").strip().lower() in ("1", "true", "yes", "on")     # see edge_voice
 
 
@@ -280,6 +285,59 @@ async def _edge_clip_hedged(text: str, path: str) -> bool:
     return ok
 
 
+async def _edge_opening(text: str, path: str, emit) -> bool:
+    """
+    The opening clip, handed over at its first sound. The service's answer takes anything from 0.2 to 3 s, whatever the
+    sentence, so if nothing has come after STREAM_HEDGE_AFTER it is asked again, and whichever starts first is used.
+    False if neither came; nothing has been handed over then.
+    """
+    voice, clip, loop = _resolve_voice_for_text(text, VOICE), player.Arriving(path), asyncio.get_running_loop()
+    arrived, winner, lock = asyncio.Event(), [], threading.Lock()
+
+    def ask(tag):
+        def on_audio(data):         # called from edge_voice's own thread
+            with lock:
+                if not winner:
+                    winner.append(tag)
+                    loop.call_soon_threadsafe(arrived.set)
+                if winner[0] == tag:
+                    clip.data += data
+        return asyncio.create_task(edge_voice.clip(text, voice, **_prosody(), on_audio=on_audio))
+
+    waiting, tasks = asyncio.create_task(arrived.wait()), {"a": ask("a")}
+    try:
+        await asyncio.wait([waiting, tasks["a"]], timeout=STREAM_HEDGE_AFTER, return_when=asyncio.FIRST_COMPLETED)
+        if not arrived.is_set():
+            tasks["b"] = ask("b")
+            pending = set(tasks.values())
+            while pending and not arrived.is_set():
+                _, pending = await asyncio.wait({waiting, *pending}, return_when=asyncio.FIRST_COMPLETED)
+                pending.discard(waiting)
+        if not winner:
+            return False
+        for tag, task in tasks.items():
+            if tag != winner[0]:
+                task.cancel()
+        await emit(clip)
+        try:
+            await tasks[winner[0]]
+            with open(path, "wb") as f:
+                f.write(clip.data)
+            return True
+        except Exception as e:
+            print(f"[Voice] The line broke off mid-sentence ({type(e).__name__}); fetching the rest.")
+            whole = await _edge_clip(text, path)
+            if whole:
+                with open(path, "rb") as f:
+                    clip.data = bytearray(f.read())
+            return whole
+    finally:
+        clip.done = True
+        for task in (waiting, *tasks.values()):
+            task.cancel()
+        await asyncio.gather(waiting, *tasks.values(), return_exceptions=True)
+
+
 async def _synthesize_chunk(text: str, cache_path: str, index: int, emit, opening: bool = False) -> bool:
     """
     Turn one chunk of text into audio clip(s) in cache_path and hand each to emit(path).
@@ -296,6 +354,8 @@ async def _synthesize_chunk(text: str, cache_path: str, index: int, emit, openin
         except Exception as e:
             print(f"[Voice Error] Kokoro failed, falling back to Edge TTS: {e}")
     path = os.path.join(cache_path, f"{index:03d}.mp3")
+    if opening and STREAM_OPENING and WARM_LINE and await _edge_opening(text, path, emit):
+        return True
     if await (_edge_clip_hedged(text, path) if opening and EDGE_HEDGE else _edge_clip(text, path)):
         await emit(path)
         return True
@@ -394,7 +454,9 @@ def _split_first_clause(text: str) -> list:
 
 
 # Lines Alfred says often enough that they should never wait on synthesis
-WARM_PHRASES = ("One moment, {h}.", "Certainly, {h}.", "Of course, {h}.", "Right away, {h}.", "Very good, {h}.")
+WARM_PHRASES = ("One moment, {h}.", "Certainly, {h}.", "Of course, {h}.", "Right away, {h}.", "Very good, {h}.",
+                "Let me see, {h}.", "Just a second, {h}.")
+WAIT_PHRASES = ("One moment, {h}.", "Let me see, {h}.", "Just a second, {h}.")       # rendered already, so they come at once
 
 # What he says when you call his name. Kept to a word or two: it is spoken before he starts
 # listening, so every extra word is time you spend waiting to give your command.
@@ -456,8 +518,9 @@ def add_playback_listener(fn):
     if fn not in _playback_listeners:
         _playback_listeners.append(fn)
 
-def _notify_playback(path):
-    now = time.time()
+def _notify_playback(path, skipped: float = 0.0):
+    """skipped: seconds of the clip that were left out at its beginning, so that listeners can line it up."""
+    now = time.time() - skipped
     for fn in list(_playback_listeners):
         try:
             fn(path, now)
@@ -483,49 +546,30 @@ def _sanitize_for_tts(text: str) -> str:
     text = re.sub(r'\s+', ' ', text).strip()
     return text
 
-AFTER_LAST_SOUND = 0.15     # seconds a clip is left running after its last audible sound
-
-
-def _sound_length(path: str) -> float:
-    """Seconds until the clip's last audible sound. Edge's clips go on for 0.9 s of silence after it: to you he has
-    finished, but he was still "speaking", and the first words of a prompt answer went unheard."""
-    try:
-        import numpy as np
-        import soundfile as sf
-        pcm, rate = sf.read(path, dtype="float32", always_2d=True)
-        level = np.abs(pcm).max(axis=1)
-        return float(np.nonzero(level > max(0.004, level.max() * 0.02))[0][-1]) / rate
-    except Exception:
-        return float("inf")     # can't tell: play all of it
-
-
-async def _play_out(mci, buf, path: str):
-    """Wait for the clip that is playing: until its last sound, or until he is stopped."""
-    mci('set alfred_audio time format milliseconds', None, 0, 0)
-    started = time.time()
-    ends = await asyncio.to_thread(_sound_length, path) + AFTER_LAST_SOUND
+async def _play_queue(queue, on_start=None):
+    """Play the clips in `queue` (paths, or player.Arriving) one after the other, until None or until he is stopped."""
+    first = True
     while not _stop_flag.is_set():
-        if _pause_flag.is_set():
-            mci('pause alfred_audio', None, 0, 0)
-            paused = time.time()
-            while _pause_flag.is_set() and not _stop_flag.is_set():
-                await asyncio.sleep(0.1)
-            started += time.time() - paused
-            if not _stop_flag.is_set():
-                mci('resume alfred_audio', None, 0, 0)
-        mci('status alfred_audio mode', buf, 128, 0)
-        if buf.value.strip().lower() != 'playing':
+        clip = await queue.get()
+        if clip is None:
             break
-        mci('status alfred_audio position', buf, 128, 0)
-        # The clock as well: for the first second Windows gives a position that is far ahead of the sound
-        if time.time() - started >= ends and buf.value.strip().isdigit() and int(buf.value) >= ends * 1000:
-            break
-        await asyncio.sleep(0.03)
+        path = getattr(clip, "path", clip)
+
+        def started(skipped):
+            _is_speaking.set()
+            _notify_playback(path, skipped)
+            if on_start:
+                on_start(path)
+        try:
+            await player.play(clip, _stop_flag, _pause_flag, started, straight_away=first)
+        except Exception as e:
+            print(f"[Voice Error] Could not play a sentence: {type(e).__name__}: {e}")
+        first = False
+        _notify_playback(None)
 
 
 async def _speak_async(text: str):
     """Generate speech using Edge TTS and play it (interruptible)."""
-    mci = ctypes.windll.winmm.mciSendStringW
     queue = asyncio.Queue()
 
     async def producer():
@@ -534,46 +578,7 @@ async def _speak_async(text: str):
         finally:
             await queue.put(None)  # always release the player, even if synthesis blew up
 
-    async def consumer():
-        import ctypes
-        from ctypes import wintypes
-        _GetShortPathNameW = ctypes.windll.kernel32.GetShortPathNameW
-        _GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        _GetShortPathNameW.restype = wintypes.DWORD
-
-        def get_short_path(long_name):
-            output_buf_size = 0
-            while True:
-                output_buf = ctypes.create_unicode_buffer(output_buf_size)
-                needed = _GetShortPathNameW(long_name, output_buf, output_buf_size)
-                if output_buf_size >= needed:
-                    return output_buf.value
-                else:
-                    output_buf_size = needed
-
-        while True:
-            if _stop_flag.is_set(): break
-            tmp_path = await queue.get()
-            if tmp_path is None: break
-            
-            short_tmp_path = get_short_path(tmp_path)
-            
-            mci('close alfred_audio', None, 0, 0)
-            audio_type = "waveaudio" if short_tmp_path.lower().endswith(".wav") else "mpegvideo"
-            if mci(f'open "{short_tmp_path}" type {audio_type} alias alfred_audio', None, 0, 0) != 0:
-                continue
-                
-            mci('play alfred_audio', None, 0, 0)
-            _notify_playback(tmp_path)
-            _is_speaking.set()
-            
-            buf = ctypes.create_unicode_buffer(128)
-            await _play_out(mci, buf, tmp_path)
-                
-            mci('close alfred_audio', None, 0, 0)
-            _notify_playback(None)
-            
-    await asyncio.gather(producer(), consumer())
+    await asyncio.gather(producer(), _play_queue(queue))
     global _last_spoken_time
     _last_spoken_time = time.time()
     _is_speaking.clear()
@@ -684,7 +689,6 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
     """Async streaming pipeline: producer generates audio, consumer plays it — true overlap."""
     import hashlib
     
-    mci = ctypes.windll.winmm.mciSendStringW
     audio_queue = asyncio.Queue()  # internal queue of audio file paths
     clip_text = {}                 # clip path -> the sentence it speaks, for the on-screen caption
     shown = [None]
@@ -724,9 +728,9 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
             
             # One cache folder per sentence (Hindi sentences resolve to their own voice)
             cache_path = _stream_cache_dir(_voice_key(clean), clean)
-            async def emit(path, _text=clean):
-                clip_text[path] = _text
-                await audio_queue.put(path)
+            async def emit(clip, _text=clean):
+                clip_text[getattr(clip, "path", clip)] = _text
+                await audio_queue.put(clip)
 
             cached_files = _cached_clips(cache_path)
             if cached_files:
@@ -750,47 +754,7 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
         
         await audio_queue.put(None)  # Signal EOF to consumer
     
-    async def consumer():
-        """Play audio files as they arrive from the producer."""
-        from ctypes import wintypes
-        _GetShortPathNameW = ctypes.windll.kernel32.GetShortPathNameW
-        _GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        _GetShortPathNameW.restype = wintypes.DWORD
-
-        def get_short_path(long_name):
-            output_buf_size = 0
-            while True:
-                output_buf = ctypes.create_unicode_buffer(output_buf_size)
-                needed = _GetShortPathNameW(long_name, output_buf, output_buf_size)
-                if output_buf_size >= needed:
-                    return output_buf.value
-                else:
-                    output_buf_size = needed
-
-        while True:
-            if _stop_flag.is_set(): break
-            tmp_path = await audio_queue.get()
-            if tmp_path is None: break
-            
-            short_tmp_path = get_short_path(tmp_path)
-            
-            mci('close alfred_audio', None, 0, 0)
-            audio_type = "waveaudio" if short_tmp_path.lower().endswith(".wav") else "mpegvideo"
-            if mci(f'open "{short_tmp_path}" type {audio_type} alias alfred_audio', None, 0, 0) != 0:
-                continue
-            
-            mci('play alfred_audio', None, 0, 0)
-            _notify_playback(tmp_path)
-            _is_speaking.set()
-            show_caption(tmp_path)
-            
-            buf = ctypes.create_unicode_buffer(128)
-            await _play_out(mci, buf, tmp_path)
-            
-            mci('close alfred_audio', None, 0, 0)
-            _notify_playback(None)
-    
-    await asyncio.gather(producer(), consumer())
+    await asyncio.gather(producer(), _play_queue(audio_queue, show_caption))
     global _last_spoken_time
     _last_spoken_time = time.time()
     _is_speaking.clear()

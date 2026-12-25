@@ -33,6 +33,25 @@ voice_engine.add_playback_listener(latency_trace.on_playback)
 CONVERSATION_WINDOW = float(__import__("os").getenv("ALFRED_CONVERSATION_WINDOW", "30"))
 
 
+PATIENCE = 2.0      # seconds of silence before he says that he is on it
+
+
+def first_words(sentences):
+    """What he says first. If he is doing something for you and it takes a while, that is said rather than nothing;
+    not for a conversation, where the answer may still turn out to be [IGNORE]."""
+    import agent_brain
+    started = time.time()
+    while True:
+        try:
+            return sentences.get(timeout=0.1)
+        except queue.Empty:
+            if agent_brain.working and not agent_brain.asked_to_wait and time.time() - started >= PATIENCE:
+                agent_brain.asked_to_wait = True
+                said = random.choice(voice_engine.WAIT_PHRASES).format(h=persona_engine.get_active_persona().honorific)
+                print(f"[Wait] Still working on it: '{said}'")
+                return said
+
+
 def _conversation_over(deadline: float) -> bool:
     """
     The window runs from whichever is later: the last command, or the moment Alfred
@@ -536,7 +555,7 @@ def main_loop():
             llm_thread.start()
             
             # Wait for first chunk
-            first_chunk = sentence_queue.get()
+            first_chunk = first_words(sentence_queue)
             latency_trace.mark("llm_first")
 
             if first_chunk is None:
@@ -626,7 +645,7 @@ def main_loop():
                     llm_thread_2 = threading.Thread(target=_run_llm_2, daemon=True)
                     llm_thread_2.start()
                     
-                    first_chunk_2 = sentence_queue_2.get()
+                    first_chunk_2 = first_words(sentence_queue_2)
                     if first_chunk_2 and first_chunk_2 != "[IGNORE]":
                         shared.push_caption(first_chunk_2)
                         shared.push_state("speaking")

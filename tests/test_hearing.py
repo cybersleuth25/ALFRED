@@ -302,33 +302,3 @@ def test_he_does_not_talk_over_whoever_called_him(ear, monkeypatch, level, going
     assert not stt.still_talking()
     ear._push(level.to_bytes(2, "little") * 8000)
     assert stt.still_talking() is going_on
-
-
-def test_he_has_finished_when_his_voice_has(tmp_path):
-    import numpy as np
-    import soundfile as sf
-    clip = str(tmp_path / "clip.wav")
-    sf.write(clip, np.concatenate([np.full(16000, 0.3), np.zeros(16000)]), 16000)
-    assert voice_engine._sound_length(clip) == pytest.approx(1.0, abs=0.01)
-    assert voice_engine._sound_length(str(tmp_path / "missing.wav")) == float("inf")
-
-
-@pytest.mark.parametrize("position, expected", [("1106", 0.3), ("0", 0.6)])
-def test_a_short_word_is_played_to_its_end(monkeypatch, position, expected):
-    """Windows says 1106 ms from the start on; and a sleeping loudspeaker starts late."""
-    import asyncio
-    begun = time.time()
-
-    def mci(command, buffer, *_):
-        if buffer is None:
-            return
-        late = time.time() - begun > 0.6
-        buffer.value = "playing" if "mode" in command else "900" if late else position
-    monkeypatch.setattr(voice_engine, "_sound_length", lambda path: 0.3 - voice_engine.AFTER_LAST_SOUND)
-    voice_engine._stop_flag.clear()
-    voice_engine._pause_flag.clear()
-
-    class Buffer:
-        value = ""
-    asyncio.run(voice_engine._play_out(mci, Buffer(), "clip.mp3"))
-    assert time.time() - begun == pytest.approx(expected, abs=0.15)

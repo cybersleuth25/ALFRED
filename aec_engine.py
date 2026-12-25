@@ -741,13 +741,19 @@ class PlaybackReference:
             self._clips = [c for c in self._clips if c[1] is None or t - c[1] < self.keep_s]
         if path is None:
             return
-        try:
-            pcm, sr = self._load(path)
-        except Exception:
-            return
-        pcm = resample(pcm, sr, self.rate)
         with self._lock:
-            self._clips.append([t, None, pcm])
+            self._clips.append([t, None, path])
+        self._loaded(self._clips[-1])
+
+    def _loaded(self, clip):
+        """The clip's sound. The first one of a reply is played while it is still arriving, so its file may come a moment later."""
+        if isinstance(clip[2], str):
+            try:
+                pcm, sr = self._load(clip[2])
+            except Exception:
+                return []
+            clip[2] = resample(pcm, sr, self.rate)
+        return clip[2]
 
     def segment(self, t0: float, seconds: float):
         """Reference audio from wall-clock t0 for `seconds` (zeros where nothing played)."""
@@ -756,7 +762,11 @@ class PlaybackReference:
         out = np.zeros(n)
         with self._lock:
             clips = list(self._clips)
-        for start, end, pcm in clips:
+        for clip in clips:
+            pcm = self._loaded(clip)
+            start, end, _ = clip
+            if not len(pcm):
+                continue
             played = pcm if end is None else pcm[: max(0, int((end - start) * self.rate))]
             off = int(round((start - t0) * self.rate))  # where the clip starts inside out
             a, b = max(0, off), min(n, off + len(played))
