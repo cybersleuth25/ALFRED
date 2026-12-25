@@ -265,6 +265,26 @@ def cancel_shutdown() -> str:
     except Exception as e:
         return f"Error cancelling shutdown: {e}"
 
+def _master_volume():
+    """The speakers' volume control. Newer pycaw hands it over as EndpointVolume, older versions have to be asked for it."""
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    speakers = AudioUtilities.GetSpeakers()
+    if hasattr(speakers, "EndpointVolume"):
+        return speakers.EndpointVolume
+    from ctypes import cast, POINTER
+    from comtypes import CLSCTX_ALL
+    return cast(speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None), POINTER(IAudioEndpointVolume))
+
+
+def get_volume() -> int:
+    """The system volume now, 0 to 100; -1 if it can't be read."""
+    try:
+        return round(_master_volume().GetMasterVolumeLevelScalar() * 100)
+    except Exception as e:
+        print(f"[System] Can't read the volume: {type(e).__name__}")
+        return -1
+
+
 def set_volume(level: int) -> str:
     """Sets system volume to a value between 0 and 100 using pycaw for precise control."""
     try:
@@ -272,14 +292,8 @@ def set_volume(level: int) -> str:
         
         # Primary method: pycaw (precise, reliable)
         try:
-            from ctypes import cast, POINTER
-            from comtypes import CLSCTX_ALL
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-            
-            devices = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            volume = cast(interface, POINTER(IAudioEndpointVolume))
-            
+            volume = _master_volume()
+
             # pycaw uses scalar (0.0 to 1.0)
             scalar = level / 100.0
             volume.SetMasterVolumeLevelScalar(scalar, None)

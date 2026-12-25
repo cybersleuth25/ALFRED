@@ -49,9 +49,10 @@
 * **On-the-Fly Dynamic Skills:** Capable of synthesizing novel Python tool modules at runtime, verifying them in an isolated sandbox, and mounting them live into the running engine.
 
 ### 🎙️ 2. Zero-Latency Voice Pipeline & Dynamic Personas
-* **Offline Continuous STT:** Built on Vosk offline acoustic models with smart wake-word detection and interrupt detection during active speech playback.
+* **Always listening, no button:** asleep, he waits for his name with an offline model (Vosk); only speech that resembles it is sent off (to Google) to be checked. Name and request can be one breath: *"Alfred, what's the weather?"*
+* **Hears speech, not noise:** a voice detector (Silero, on the laptop) decides when you start and stop talking, so fans, taps and hiss don't set him off. After he answers you have 30 seconds to go on without his name (`ALFRED_CONVERSATION_WINDOW`).
 * **Neural TTS (Piper & Chatterbox):** Local neural voice generation using Piper (`en_GB-alan`, `en_GB-northern_english_male`) and emotional speech synthesis with customizable voice references.
-* **Switchable Personas:** Hot-swap between **Alfred** (loyal, refined butler), **JARVIS** (analytical, futuristic engineer), and **FRIDAY** (tactical, concise) with adaptive emotional tone detection via the Mood Engine.
+* **Switchable Personas:** Hot-swap between **Alfred** (the family butler: the person first, then the task; asks after a headache or an exam later), **JARVIS** (analytical, futuristic engineer), and **FRIDAY** (tactical, concise) with adaptive emotional tone detection via the Mood Engine.
 
 ### 👁️ 3. Computer Vision & Air-Gesture Engine
 * **MediaPipe Hand & Face Tracking:** Real-time skeletal landmark detection enabling touchless air gestures (pinch to zoom, swipe to pan, fist to close, peace sign).
@@ -69,6 +70,7 @@
 ### 🛡️ 5. Sentry Tripwire & Hardware Defense
 * **Hardware Insertion Tripwire:** Instant detection and telemetry logging of unknown USB storage insertion, auto-capturing webcam snapshots of whoever plugged it in.
 * **Process Anomaly Watcher:** Monitors suspicious background processes, elevated CPU/network spikes, and unauthorized desktop access.
+* **Quiet by default:** only real threats reach your phone, once each (a miner, a script that downloads code and runs it, a new drive). Everything else is capped at 10 messages an hour (`TELEGRAM_MAX_PER_HOUR`); reminders and critical alerts always go.
 * **Telegram Incident Alerts:** Dispatches security snapshots and incident reports straight to your authorized Telegram handle with remote kill/lock commands.
 
 ### 🌐 6. Cyberpunk HUD Command Center (V3)
@@ -179,6 +181,7 @@ GROQ_API_KEY="gsk_your_groq_api_key_here"
 
 # User Profile
 ALFRED_USER_NAME="Your Name"
+STT_VOCABULARY="Mudigere, Hassan"   # names and places you talk about, so he hears them right
 ALFRED_USER_LOCATION="Your City, Country"
 
 # Optional: Mobile Remote Control
@@ -225,7 +228,7 @@ npm --prefix frontend run build
 ```powershell
 .\build_app.bat --install        # once: builds JARVIS.exe and adds it to the Start menu and Desktop
 ```
-Open **JARVIS** like any other app. Closing its window turns everything off: server, microphone, camera, notch and
+Open **JARVIS** like any other app (searching for **Alfred** finds him too). Closing its window turns everything off: server, microphone, camera, notch and
 background terminal jobs (he asks first if one is still running). Minimise it to keep him listening. Changes to the code
 don't need a rebuild; the exe only starts `jarvis_app.py`. If he won't start, see `logs/app.log` and `logs/console.log`.
 
@@ -255,8 +258,9 @@ Open **`http://localhost:5173`** in your browser.
 Uses the running backend on `:8000`, or starts it if needed. Requires `pywebview` (in `requirements.txt`).
 
 ### Option 4: Start with Windows
-Run `install_startup.ps1` once, or add a shortcut of `start_alfred.vbs` to `shell:startup`. The app then starts minimised
-in the taskbar, already listening; closing its window still turns everything off.
+Run `install_startup.ps1` once (`-Remove` undoes it). The app then starts at sign-in, minimised in the taskbar; closing its
+window still turns everything off. It uses a scheduled task because Windows starts the Startup folder last, one program
+at a time, which can take minutes.
 
 ---
 
@@ -265,14 +269,19 @@ in the taskbar, already listening; closing its window still turns everything off
 | Voice Trigger | Action Performed |
 | :--- | :--- |
 | `"Hey Alfred"` / `"Alfred"` | Wake up and listen for instructions |
+| `"Fix the login bug in <project>"`, `"Add dark mode to <project>"` | Hands the job to Claude Code, on a separate copy and branch, after you approve. `"How is Claude getting on?"`, `"Tell Claude to also …"`, `"Bring it in"` or `"Throw away Claude's changes"` follow it up. `"Show me where you're working"` opens the Work page: every step in plain words, live, with the code behind a button. `"What's going on in <project>?"` says how a project stands. Needs `claude` installed and signed in; nothing is ever pushed |
+| `"Show me <project>"`, `"Run <project>"`, `"Show me the project"` | Starts the project and opens it in the browser, with Claude Code's changes if they aren't in yet. `"Stop the project"` ends it |
 | `"Switch persona to Jarvis / Friday"` | Swaps system personality, attitude, and TTS voice |
 | `"Engage Protocol Omega"` | Activates focus mode, kills distraction apps, plays Lo-Fi |
+| `"Alfred"` | "Sir?" if you were just talking; after a few hours a greeting about one real thing (a meeting, rain, a finished job), never the same twice |
 | `"What's my status / briefing"` | Runs morning briefing (weather, system telemetry, tasks) |
 | `"Lock system / sleep PC"` | Instantly triggers native Windows security lock or sleep |
 | `"Open PinViz"` | Launches 3D spatial photo visualizer with webcam gesture control |
 | `"Who is at my desk?"` | Runs face detection and reports present individuals |
 | `"What's on my calendar / schedule?"` | Reads today's meetings and events synced from Google & Samsung Calendar |
 | `"Schedule a meeting [title] at [time]"` | Schedules a new event on Google Calendar (syncs down to your phone) |
+| `"I have a DBMS test tomorrow at 10"` | Remembers it, offers to put it in the calendar with a reminder, and asks how it went once it is over |
+| `"Sign in to my calendar"` | Opens Google's sign-in page. If this is needed every week, the Google Cloud project is in "Testing": make the credentials in Google's **Personal mode** instead (notes at the top of `google_calendar_auth.py`) |
 | `"Research [topic]"` | Delegates to Scholar & OSINT sub-agents to generate a briefing |
 
 ---

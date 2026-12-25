@@ -7,6 +7,7 @@ import ctypes
 import difflib
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 
@@ -56,6 +57,64 @@ def projects() -> dict:
         return {e.name.lower(): Path(e.path) for e in os.scandir(CODE_ROOT) if e.is_dir() and not e.name.startswith(".")}
     except OSError:
         return {}
+
+
+_titles, _worked = {}, {}          # path -> (when read, value)
+
+
+def title(path) -> str:
+    """What a project calls itself at the top of its README: "Hazir" lives in a folder named Muslim. "" if it doesn't say."""
+    path = Path(path)
+    if path == JARVIS_ROOT:
+        return ""
+    kept = _titles.get(path)
+    if kept and time.time() - kept[0] < 600:
+        return kept[1]
+    found = ""
+    try:
+        with open(path / "README.md", encoding="utf-8", errors="ignore") as f:
+            heading = next((line for _, line in zip(range(40), f) if re.match(r"#+ ", line)), "")
+        words = re.sub(r"[^\w\s'&.,:()\u2014\u2013|-]", "", heading.lstrip("# ")).strip()
+        words = re.split(r"\s[\u2014\u2013|-]\s|[:,(]", words)[0].strip()
+        words = re.sub(r"\s+(?:website|mobile app|app|trading bot|bot|project)$", "", words, flags=re.IGNORECASE)
+        found = words if 0 < len(words.split()) <= 4 else ""
+    except OSError:
+        pass
+    _titles[path] = (time.time(), found)
+    return found
+
+
+def last_worked_on(path) -> float:
+    """When something was last saved or committed there, near enough to put projects in order. 0 if unknown."""
+    path = Path(path)
+    kept = _worked.get(path)
+    if kept and time.time() - kept[0] < 120:
+        return kept[1]
+    newest = 0.0
+    try:
+        with open(path / ".git" / "logs" / "HEAD", "rb") as f:
+            f.seek(max(0, os.path.getsize(f.name) - 2000))
+            stamp = re.search(rb"> (\d{9,11}) [+-]\d{4}", f.read().splitlines()[-1])
+            newest = float(stamp.group(1)) if stamp else 0.0
+    except (OSError, IndexError):
+        pass
+    skip = SKIP_DIRS | {"dist", "build"}
+    try:
+        level = [path]
+        for depth in range(3):
+            inside = []
+            for folder in level[:60]:
+                for e in os.scandir(folder):
+                    if e.is_dir(follow_symlinks=False):
+                        if depth < 2 and e.name.lower() not in skip and not e.name.startswith("."):
+                            inside.append(e.path)
+                    else:
+                        newest = max(newest, e.stat().st_mtime)
+            level = inside
+    except OSError:
+        pass
+    _worked[path] = (time.time(), newest)
+    return newest
 
 
 def _clean(name: str) -> str:

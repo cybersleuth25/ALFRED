@@ -4,6 +4,7 @@ Gives Alfred access to the live internet: web search, news, earthquakes, and dai
 """
 
 import os
+import re
 import sys
 import requests
 from datetime import datetime
@@ -224,6 +225,10 @@ def get_news(topic: str = "world") -> str:
 # ─────────────────────────────────────────────
 # TOOL 3: Earthquake Monitor (USGS — free API)
 # ─────────────────────────────────────────────
+_QUAKE_LIMITS = ("\n(Only magnitude 4.5 and above is listed here. A smaller quake, such as a local one in Karnataka, "
+                 "will be missing even though it happened: look for it with get_news.)")
+
+
 def get_earthquakes(only_india: bool = True) -> str:
     """
     Fetches the most recent significant earthquakes from the USGS live feed.
@@ -240,7 +245,7 @@ def get_earthquakes(only_india: bool = True) -> str:
             return "No significant earthquakes detected in the last 7 days."
         
         indian_regions = [
-            "india", "andaman", "nicobar", "kashmir", "ladakh", "assam", 
+            "andaman", "nicobar", "kashmir", "ladakh", "assam", 
             "gujarat", "delhi", "himalaya", "uttarakhand", "himachal", 
             "bay of bengal", "arabian sea", "sikkim", "arunachal", "manipur",
             "mizoram", "nagaland", "tripura", "meghalaya", "hindu kush"
@@ -254,7 +259,7 @@ def get_earthquakes(only_india: bool = True) -> str:
             
             is_india = False
             # Keyword match
-            if any(r in place for r in indian_regions):
+            if any(r in place for r in indian_regions) or re.search(r"\bindia\b", place):  # not "Southwest Indian Ridge"
                 is_india = True
             # Geolocation bounding box for India (Lat: 6.0°N to 37.5°N, Lon: 68.0°E to 97.5°E)
             elif len(coords) >= 2:
@@ -269,7 +274,7 @@ def get_earthquakes(only_india: bool = True) -> str:
                 filtered.append(eq)
         
         if only_india and not filtered:
-            return "No significant seismic activity detected in or near India this week."
+            return "No significant seismic activity detected in or near India this week." + _QUAKE_LIMITS
         
         output = []
         for eq in filtered[:5]:
@@ -284,7 +289,7 @@ def get_earthquakes(only_india: bool = True) -> str:
         
         target_name = "India" if only_india else "Global"
         header = f"Seismic Activity Report ({target_name}):\n"
-        return header + "\n".join(output)
+        return header + "\n".join(output) + _QUAKE_LIMITS
     except Exception as e:
         return f"Failed to fetch earthquake data: {e}"
 
@@ -326,7 +331,7 @@ def daily_briefing() -> str:
         quakes = get_earthquakes(only_india=True)
         if "No significant seismic activity" not in quakes and "Failed" not in quakes:
             sections.append("")
-            sections.append(quakes)
+            sections.append(quakes.replace(_QUAKE_LIMITS, ""))
     except:
         pass
     

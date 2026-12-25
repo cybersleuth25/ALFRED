@@ -293,3 +293,31 @@ def test_must_act_keeps_requiring_a_tool_until_one_has_run(agent):
     ])
     agent_brain.run("find a free slot and block it", [], PERSONA, "Master Mihir", must_act=True)
     assert [r.get("tool_choice") for r in client.requests[:3]] == ["required", "required", "auto"]
+
+
+# ── Nothing goes on the calendar that wasn't asked for ──
+
+_EVENT = '{"title": "Printer issue", "start_time": "2999-12-24T18:45:00"}'
+
+
+@pytest.mark.parametrize("said", ["to my calendar", "No, I said sign into my calendar."])
+def test_an_event_nobody_asked_for_is_not_created(agent, said):
+    client = agent.install([_tool_chunks("create_calendar_event", _EVENT), [_chunk("What about your calendar, sir?")]])
+    agent_brain.run(said, [{"role": "user", "content": "add the viva to my calendar"}, {"role": "assistant", "content": "Done, sir."}], PERSONA, "sir")
+    assert not agent.calls.called
+    assert "didn't ask" in str(client.requests[1]["messages"][-1]["content"])
+
+
+@pytest.mark.parametrize("said, before", [
+    ("schedule a viva for Monday at ten", []),
+    ("block two hours for study tonight", []),
+    ("kal paanch baje meeting daal do", []),
+    ("yes please", [{"role": "user", "content": "my viva is on Monday"}, {"role": "assistant", "content": "Shall I put it in your calendar, sir?"}]),
+    ("five o'clock", [{"role": "user", "content": "schedule a viva"}, {"role": "assistant", "content": "At what time, sir?"}]),
+])
+def test_an_event_that_was_asked_for_is_created(said, before):
+    assert agent_brain.wants_event(said, before)
+
+
+def test_a_yes_to_some_other_question_adds_nothing():
+    assert not agent_brain.wants_event("yes", [{"role": "user", "content": "what's the weather"}, {"role": "assistant", "content": "Rain, sir. Anything else?"}])

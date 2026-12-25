@@ -30,6 +30,8 @@ from datetime import datetime
 import numpy as np
 
 import brain_pool
+import plain_speech
+import voice_engine
 import shared
 
 MAX_STEPS = int(os.getenv("ALFRED_AGENT_MAX_STEPS", "6"))
@@ -280,6 +282,11 @@ _PC_GROUPS = (
      ("edit_file", "create_file")),
     (r"code|codebase|repos?|repository|projects?|bugs?|errors?|function|script|package|dependenc\w+|lint|debug|stack ?trace|crash\w*|api|todo comments?|contains?|mentions?",
      ("search_in_files",)),
+    (r"claude|coding jobs?|bugs?|features?|refactor|implement|debug|build|write|fix|code",
+     ("start_coding_job", "continue_coding_job", "coding_jobs", "finish_coding_job", "show_coding_work")),
+    (r"projects?|status|progress|going on|happening|update", ("project_news", "my_projects")),
+    (r"(?:once|when|after|as soon as)\b.*\b(?:done|finish\w*|ready)", ("show_when_done",)),
+    (r"show|run|start|launch|preview|demo|see|try|play|browser|localhost|dev server", ("show_project", "stop_showing")),
     (r"git|commit\w*|uncommitted|branch|merge|push|pull|repos?|unsaved work", ("git_status_diff", "git_smart_commit")),
     (r"terminal|command|cmd|powershell|shell|run|execute|install|uninstall|update|upgrade|winget|ping|ipconfig|port|process(?:es)?|kill|job",
      ("background_jobs", "system_status", "close_app")),
@@ -294,7 +301,7 @@ _PC_GROUPS = tuple((re.compile(rf"\b(?:{words})\b", re.IGNORECASE), tools) for w
 # Words that make it a laptop job by themselves. "run", "open" or "project" alone don't: "run me through
 # the news", "my project is due".
 _RE_PC = re.compile(
-    r"\b(?:(?<!to )files?|folders?|director(?:y|ies)|my (?:downloads?|desktop|documents|pc|laptop|computer|repos?|code|apps?|projects)|uncommitted|terminal|powershell|command prompt|cmd|"
+    r"\b(?:claude|cloud code|coding jobs?|(?<!to )files?|folders?|director(?:y|ies)|my (?:downloads?|desktop|documents|pc|laptop|computer|repos?|code|apps?|projects)|uncommitted|terminal|powershell|command prompt|cmd|"
     r"winget|npm|pnpm|yarn|pip|git|commit|repo(?:sitory)?|codebase|localhost|port \d+|ipconfig|clipboard|recycle bin|disk space|storage|ram|cpu|"
     r"process(?:es)?|task manager|dev server|unit tests?|run (?:the |my |all )*(?:tests?|build|server|script|project|app|command)|"
     r"(?:build|fix|debug|test|lint|compile|start|run|open|check|in|on|of) (?:the |my )?(?!(?:the|a|an|my|our|this|that)\b)[\w-]+ (?:project|repo|app|code|build|server|script)|"
@@ -378,7 +385,8 @@ How you work:
 - If you don't know and can't find out (for example something personal that was never recorded), say so. Don't guess.
 
 - Never invent anything about {user_title} (projects, plans, habits) that isn't given below or in a tool result.
-- Final answer: 1 to 3 natural spoken sentences, then stop: no closing offers ("Let me know if...", "Ready to help"). No markdown, lists, emoji or URLs unless asked.{context}"""
+- Speak as one person to another, in your own character, not as a report. If what you found touches them (danger near home, bad news, good news), say a word about that first.
+- Final answer: 1 to 3 natural spoken sentences, the first one short, then stop: no closing offers ("Let me know if...", "Ready to help"). No markdown, lists, emoji or URLs unless asked.{context}"""
 
 
 def _pc_system_prompt(persona, user_title: str, context: str) -> str:
@@ -401,6 +409,7 @@ How you work:
 - Do the job, don't describe it. Never tell {user_title} to do or type something you can do with a tool.
 - Look before you act: find the real file, folder, error or setting first. Never guess paths, file contents or results.
 - Use the exact tool when there is one (find_files, move_files, open_item, system_status, edit_file). Use run_terminal_command for everything else: git, npm, python, winget, networking, settings, bulk work. It is PowerShell 7. One command per call, or join them with ; when they belong together. Never use commands that wait for input.
+- Real coding work (a bug to find, a feature, a refactor, tests) goes to start_coding_job with the whole request in {user_title}'s words; Claude Code does it in the background. To let {user_title} see or try a project, show_project starts it and opens it. Use edit_file yourself only for a small change they spell out. If they don't say which project, ask.
 - Installing software: winget install --id <exact id> -e --accept-source-agreements --accept-package-agreements. Look the id up with winget search first if you aren't certain.
 - A command that takes long carries on in the background and {user_title} is told when it ends. Say that it is running; don't wait for it or start it again.
 - After changing something, check that it worked if a quick look can tell. If a step fails, read the error, work out why and try a different way. Give up only after two different attempts, and say what the obstacle is.
@@ -429,7 +438,7 @@ def _call(client, model: str, messages: list, tools: list, on_text, tool_choice:
         # Gemini's signature on a tool call means nothing to Groq, which rejects fields it doesn't know
         kwargs["messages"] = [{**m, "tool_calls": [{k: v for k, v in c.items() if k != "extra_content"} for c in m["tool_calls"]]}
                               if m.get("tool_calls") else m for m in messages]
-    content = ""
+    content, repeating = "", False
     calls = {}
     # Fail fast on rate limits so run() can switch models instead of the SDK sleeping for ~20 s
     if isinstance(client, shared._BrainClient) and hasattr(client._inner, "with_options"):
@@ -440,9 +449,12 @@ def _call(client, model: str, messages: list, tools: list, on_text, tool_choice:
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta
-        if getattr(delta, "content", None):
+        if getattr(delta, "content", None) and not repeating:
             content += delta.content
             on_text(delta.content)
+            cut = brain_pool.second_answer_at(content)
+            if cut:
+                content, repeating = content[:cut], True
         for tc in getattr(delta, "tool_calls", None) or []:
             slot = calls.setdefault(tc.index, {"id": None, "name": "", "arguments": ""})
             if getattr(tc, "extra_content", None):
@@ -491,6 +503,31 @@ def _refuse_past_event(name: str, args: dict):
             "If the user wanted an upcoming date, what you found is not it: tell them what you found instead.")
 
 
+# Words that ask for something to go on the calendar. The word "calendar" alone isn't one: a clipped
+# "sign into my calendar" reached the model as "to my calendar", and it made up an event to put there.
+_RE_WANTS_EVENT = re.compile(
+    r"\b(?:add|put|save|note|mark|set|create|make|schedule|reschedule|book|block|reserve|arrange|plan|pencil|enter|include|"
+    r"move|shift|push|postpone|remind|reminder|new (?:event|meeting|appointment)|calendar (?:it|that|this|them)|"
+    r"daal|dal ?do|lagao|laga ?do|rakh ?do|likh)\b|डाल|जोड़|लगा ?द|रख ?द|लिख|याद दिला", re.IGNORECASE)
+
+
+def wants_event(prompt: str, history: list) -> bool:
+    """Did the user ask for something to go on the calendar, or answer Alfred's question about doing so?"""
+    if _RE_WANTS_EVENT.search(prompt):
+        return True
+    said = [m["content"] for m in history if m.get("role") in ("user", "assistant") and m.get("content")]
+    # "Shall I put it in?" "Yes." Or "schedule a meeting", "At what time?", "Five."
+    return len(said) > 1 and "?" in said[-1] and bool(_RE_WANTS_EVENT.search(said[-1]) or _RE_WANTS_EVENT.search(said[-2]))
+
+
+def refuse_unasked_event(name: str, may_add: bool):
+    """Nothing goes on the calendar that wasn't asked for. Returns the message for the model, or None."""
+    if name != "create_calendar_event" or may_add:
+        return None
+    return ("Not created: the user didn't ask for anything to be put on the calendar. Never add an event on your own. "
+            "If their words were cut off or unclear, ask what they meant; if something seems worth adding, ask first.")
+
+
 def _retry_after(e: Exception):
     """Seconds Groq asks us to wait ("Please try again in 4.2s"), if it says."""
     m = re.search(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)\b", str(e))
@@ -526,13 +563,18 @@ class _Speaker:
         self.buffer = ""
         self.spoken = False
         self.muted = False  # set once the reply turns out to be [IGNORE]
+        self.in_code = False
         self.hold = False   # while True, nothing is spoken: the draft is still being checked
 
     def feed(self, token: str):
         self.buffer += token
+        cut = brain_pool.second_answer_at(self.buffer)
+        if cut:
+            self.buffer = self.buffer[:cut] + " "
         m = re.search(r"\[MOOD:\s*(\w+)\]\s*", self.buffer, flags=re.IGNORECASE)
         if m:
             shared.push_mood(m.group(1).lower())
+            voice_engine.set_mood(m.group(1))
             self.buffer = self.buffer.replace(m.group(0), "")
         if self.buffer.lstrip().startswith("[") and "]" not in self.buffer:
             return  # might be the start of a tag; wait
@@ -552,7 +594,11 @@ class _Speaker:
             self.muted = True
         if self.muted:
             return
-        text = text.replace("[IGNORE]", "").strip()
+        text = text.replace("[IGNORE]", "")
+        parts = text.split("```")
+        text = " ".join(p for i, p in enumerate(parts) if (i % 2 == 1) == self.in_code)
+        self.in_code ^= len(parts) % 2 == 0
+        text = plain_speech.without_code(text).strip()
         if text and self.tts:
             self.tts(text)
             self.spoken = True
@@ -562,7 +608,8 @@ class _Speaker:
         self.buffer = ""
 
 
-def run(prompt: str, history: list, persona, user_title: str, context: str = "", tts_callback=None, must_act: bool = False):
+def run(prompt: str, history: list, persona, user_title: str, context: str = "", tts_callback=None, must_act: bool = False,
+        without: tuple = ()):
     """
     Answer one request with tools. Returns {"speech", "tools"} or None if the
     model couldn't be reached (the caller then falls back to the legacy loop).
@@ -589,6 +636,7 @@ def run(prompt: str, history: list, persona, user_title: str, context: str = "",
         query = " ".join([m["content"] for m in history[-2:] if m.get("role") == "user" and m.get("content")]
                          + [prompt])[-600:]
         active = select_tools(query)
+        active = [n for n in active if n not in without]
         system = _system_prompt(persona, user_title, context)
     messages = [{"role": "system", "content": system}]
     messages += [{"role": m["role"], "content": m["content"]} for m in history[-(4 if pc else HISTORY_MESSAGES):]
@@ -606,6 +654,7 @@ class _Job:
         self.client, self.model, self.must_act, self.pc = client, model, must_act, pc
         self.used = []
         self.done = {}             # (tool, args) -> result, so a repeated call isn't executed twice
+        self.may_add = wants_event(prompt, messages[1:-1])   # between the instructions and this request: the talk so far
         self.last_key = None
         self.step = 0
         self.checked = False
@@ -648,6 +697,10 @@ class _Job:
                 return _call(client, model, self.messages, tools, speaker.feed, choice, effort)
             except Exception as e:
                 speaker.buffer = ""
+                if choice == "required" and "tool choice is required" in str(e).lower():
+                    print("[Agent] It would rather just answer; letting it")
+                    choice = "auto"
+                    continue
                 if _is_garbled_call(e) and not retried:
                     print(f"[Agent] {model} wrote a call that couldn't be read, asking again")
                     retried = True
@@ -703,6 +756,10 @@ class _Job:
                     if found else "No matching tool exists. Tell the user plainly which part you can't do."), None, False
         if name not in TOOLS.schemas:
             return f"Error: no tool called {name}. Use find_tools to look for one.", None, False
+        allowed = TOOLS.schemas[name]["function"]["parameters"].get("properties") or {}
+        if allowed and any(a not in allowed for a in args) and any(a in allowed for a in args):
+            # An option it made up (get_news(topic=..., section="science")) cost a failed call and a second or two
+            args = {a: v for a, v in args.items() if a in allowed}
         key = (name, json.dumps(args, sort_keys=True, default=str))
         if key in self.done and (name not in REPEATABLE or self.last_key == key):
             # Models sometimes re-issue a call they already made; running it again would
@@ -713,7 +770,7 @@ class _Job:
             self._say_wait(speaker)
         print(f"[Agent] step {self.step + 1}: {name}({str(args)[:300]})")
         t0 = time.time()
-        result = _refuse_past_event(name, args) or str(core_tools.execute_tool(name, args))
+        result = refuse_unasked_event(name, self.may_add) or _refuse_past_event(name, args) or str(core_tools.execute_tool(name, args))
         print(f"[Agent]   -> {result[:160]!r} ({time.time() - t0:.1f}s)")
         self.used.append(name)
         self.done[key] = result[:RESULT_CHARS]
@@ -746,6 +803,10 @@ class _Job:
                 if not self.used:
                     return None
                 speaker.hold = False
+                if self.draft:      # only the check of it failed; that is no reason to say he couldn't do it
+                    speaker.discard()
+                    speaker.say(self.draft)
+                    return {"speech": self.draft, "tools": self.used}
                 return {"speech": _report_without_model(self.done, self.persona, speaker), "tools": self.used}
 
             if not calls:
@@ -766,7 +827,9 @@ class _Job:
                 if self.draft:
                     # the reply to the check was held back; the weaker fallback model sometimes
                     # repeats the check instead of answering it, and then the draft stands
-                    if not final or final.lower().startswith(("check that draft", "1) every action")):
+                    # ...or reports on it: "The draft is entirely supported by the search results, sir."
+                    if (not final or final.lower().startswith(("check that draft", "1) every action"))
+                            or ("draft" in final.lower() and "draft" not in self.draft.lower())):
                         final = self.draft
                     speaker.discard()
                     speaker.hold = False

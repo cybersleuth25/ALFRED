@@ -62,7 +62,7 @@
     {"id": "kw-09", "cat": "weather_news", "text": "how much battery do i have", "expect": "tool:get_battery_status"},
     {"id": "kw-10", "cat": "weather_news", "text": "read my journal", "expect": "tool:read_journal"},
     {"id": "kw-11", "cat": "weather_news", "text": "what's the news today", "expect": "tool:get_news"},
-    {"id": "kw-12", "cat": "weather_news", "text": "what do you see", "expect": "tool:analyze_webcam_local"},
+    {"id": "kw-12", "cat": "weather_news", "text": "what do you see", "expect": "tool:look_through_camera"},
 
     {"id": "os-01", "cat": "os_control", "text": "lock my pc", "expect": "tool:lock_pc"},
     {"id": "os-02", "cat": "os_control", "text": "Lock my computer.", "expect": "tool:lock_pc"},
@@ -239,6 +239,6 @@
     {"id": "agent-05", "cat": "agent", "text": "type hello world in the editor", "expect": "route:agent", "llm_tools": ["keyboard_type"]},
     {"id": "agent-06", "cat": "agent", "text": "send an email to my professor", "expect": "route:agent"},
     {"id": "agent-07", "cat": "agent", "text": "commit my changes with message fix login bug", "expect": "route:agent", "llm_tools": ["git_smart_commit"]},
-    {"id": "agent-08", "cat": "agent", "text": "volume up", "expect": "route:agent", "llm_tools": ["set_volume", "toggle_system_volume"]}
+    {"id": "agent-08", "cat": "agent", "text": "volume up", "expect": "tool:set_volume"}
   ]
 }

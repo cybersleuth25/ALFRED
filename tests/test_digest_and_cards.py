@@ -453,6 +453,7 @@ def test_barge_in_worker_pauses_then_resumes_without_stopping(monkeypatch):
     import voice_engine
 
     state = {"paused": False, "stopped": 0, "events": []}
+    monkeypatch.setattr(b, "_look", lambda pcm: "pause")        # what the silent check hears over him
     script = iter(["", "pause", "", "", "resume", "", ""])
 
     class Stream:

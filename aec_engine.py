@@ -20,6 +20,7 @@ The text-level guards (voice_engine.is_self_echo, stt_guard) stay on top.
 import os
 import sys
 import time
+import ctypes
 import threading
 import collections
 
@@ -276,12 +277,16 @@ class _DspSource:
         self._dmo = None
 
 
+_portaudio_lock = threading.Lock()
+
+
 class _PyAudioSource:
     """Plain mic, no AEC. Same pull() contract as _DspSource."""
 
     def __init__(self):
         import pyaudio
-        self._pa = pyaudio.PyAudio()
+        with _portaudio_lock:           # PortAudio's own start-up isn't thread-safe
+            self._pa = pyaudio.PyAudio()
         self._stream = self._pa.open(format=pyaudio.paInt16, channels=1, rate=RATE, input=True,
                                      frames_per_buffer=RATE // 100)
 
@@ -296,7 +301,8 @@ class _PyAudioSource:
             self._stream.stop_stream()
             self._stream.close()
         finally:
-            self._pa.terminate()
+            with _portaudio_lock:
+                self._pa.terminate()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -342,6 +348,19 @@ class _Reader:
         with self._cv:
             return len(self._buf) // SAMPLE_WIDTH
 
+    def peek(self) -> bytes:
+        """Everything waiting to be read, left where it is."""
+        with self._cv:
+            return bytes(self._buf)
+
+    def keep_last(self, n_frames: int) -> int:
+        """Forget all but the newest n_frames. Returns how many there are."""
+        with self._cv:
+            extra = len(self._buf) - max(0, n_frames) * SAMPLE_WIDTH
+            if extra > 0:
+                del self._buf[:extra]
+            return len(self._buf) // SAMPLE_WIDTH
+
     def flush(self):
         with self._cv:
             self._buf.clear()
@@ -363,8 +382,58 @@ class _Reader:
         self.close()
 
 
-class _CaptureHub:
+class _SilentOutput:
+    """
+    Plays silence for as long as the DSP is running.
+
+    The DSP cancels what the speakers play, and gives up when they play nothing: after four seconds it
+    fails with 0x87CC000A (no active render stream) and delivers no microphone audio before that. He was
+    then deaf whenever the room was quiet, and restarted it cold at each sentence, so the first words of
+    his own voice leaked through and he took them for the user. One endlessly looped buffer; no thread.
+    """
+
+    class _Format(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("tag", ctypes.c_uint16), ("channels", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("bytes_per_s", ctypes.c_uint32),
+                    ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("extra", ctypes.c_uint16)]
+
+    class _Header(ctypes.Structure):
+        _fields_ = [("data", ctypes.c_void_p), ("length", ctypes.c_uint32), ("recorded", ctypes.c_uint32), ("user", ctypes.c_void_p),
+                    ("flags", ctypes.c_uint32), ("loops", ctypes.c_uint32), ("next", ctypes.c_void_p), ("reserved", ctypes.c_void_p)]
+
     def __init__(self):
+        self._handle = ctypes.c_void_p()
+        self._winmm = ctypes.WinDLL("winmm")
+        for name in ("waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader"):
+            getattr(self._winmm, name).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        self._winmm.waveOutReset.argtypes = self._winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+        fmt = self._Format(1, 1, RATE, RATE * 2, 2, 16, 0)
+        error = self._winmm.waveOutOpen(ctypes.byref(self._handle), 0xFFFFFFFF, ctypes.byref(fmt), None, None, 0)     # the default output
+        if error:
+            self._handle = None
+            raise OSError(f"waveOutOpen failed ({error})")
+        self._buffer = ctypes.create_string_buffer(RATE * 2)
+        self._header = self._Header(ctypes.cast(self._buffer, ctypes.c_void_p).value, RATE * 2)
+        size = ctypes.sizeof(self._header)
+        self._winmm.waveOutPrepareHeader(self._handle, ctypes.byref(self._header), size)
+        self._header.flags |= 0x4 | 0x8         # begin and end of a loop
+        self._header.loops = 0xFFFFFFFF
+        error = self._winmm.waveOutWrite(self._handle, ctypes.byref(self._header), size)
+        if error:
+            self.close()
+            raise OSError(f"waveOutWrite failed ({error})")
+
+    def close(self):
+        if self._handle:
+            self._winmm.waveOutReset(self._handle)
+            self._winmm.waveOutUnprepareHeader(self._handle, ctypes.byref(self._header), ctypes.sizeof(self._header))
+            self._winmm.waveOutClose(self._handle)
+            self._handle = None
+
+
+class _CaptureHub:
+    def __init__(self, cancel: bool = True):
+        self._cancel = cancel
         self._readers = []
         self._lock = threading.Lock()
         self._thread = None
@@ -372,6 +441,7 @@ class _CaptureHub:
         self.backend = None          # "dsp" | "pyaudio"
         self._ready = threading.Event()
         self._error = None
+        self._silence = None
 
     def subscribe(self) -> _Reader:
         with self._lock:
@@ -397,7 +467,11 @@ class _CaptureHub:
             raise IOError(f"mic capture failed: {self._error}")
 
     def _open_source(self):
-        if aec_enabled() and sys.platform == "win32":
+        if self._cancel and aec_enabled() and sys.platform == "win32":
+            try:
+                self._silence = _SilentOutput()
+            except Exception as e:
+                print(f"[AEC] Could not keep the speakers active ({e}); the mic may drop out in a quiet room.")
             try:
                 src = _DspSource()
                 self.backend = "dsp"
@@ -441,10 +515,13 @@ class _CaptureHub:
             print(f"[AEC] Capture error: {e}")
         finally:
             self.alive = False
-            try:
-                src.close()
-            except Exception:
-                pass
+            for part in (src, self._silence):
+                try:
+                    if part:
+                        part.close()
+                except Exception:
+                    pass
+            self._silence = None
             with self._lock:
                 readers = list(self._readers)
             for r in readers:
@@ -453,13 +530,59 @@ class _CaptureHub:
 
 
 _hub = _CaptureHub()
+_plain_hub = _CaptureHub(cancel=False)
 _hub_lock = threading.Lock()
 
 
 def open_stream() -> _Reader:
-    """Subscribe to the shared (echo-cancelled when available) 16 kHz mono int16 mic."""
+    """Subscribe to the shared (echo-cancelled when available) 16 kHz mono int16 mic. For listening
+    while he talks: the canceller also cuts the quiet parts of the user's speech."""
     with _hub_lock:
         return _hub.subscribe()
+
+
+def open_plain_stream() -> _Reader:
+    """Subscribe to the mic as it is. For listening while he is silent, when there is no echo."""
+    with _hub_lock:
+        return _plain_hub.subscribe()
+
+
+_bluetooth = [0.0, False]
+
+
+def output_is_bluetooth() -> bool:
+    """
+    Is he speaking through a Bluetooth device? Windows' canceller doesn't work there: the sound comes
+    out later than it can follow. Measured with an M12VP: his voice reached the mic at 1628 and left the
+    canceller at 1501, and when the mic could not hear it at all, a longer echo window put it *into* the
+    recording.
+    """
+    now = time.time()
+    if now - _bluetooth[0] > 3.0:
+        _bluetooth[0] = now
+        try:
+            _bluetooth[1] = _output_bus().upper().startswith("BTH")
+        except Exception:
+            pass        # keep the last answer
+    return _bluetooth[1]
+
+
+def _output_bus() -> str:
+    """How the default output is connected: "BTHENUM", "HDAUDIO", "USB"..."""
+    import comtypes
+    from pycaw.constants import CLSID_MMDeviceEnumerator
+    from pycaw.pycaw import IMMDeviceEnumerator
+    try:
+        comtypes.CoInitialize()
+    except OSError:
+        pass
+    device = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER).GetDefaultAudioEndpoint(0, 1)
+    store = device.OpenPropertyStore(0)
+    for i in range(store.GetCount()):
+        key = store.GetAt(i)
+        if key.pid == 24 and str(key.fmtid).upper() == "{A45C254E-DF1C-4EFD-8020-67D146A850E0}":        # PKEY_Device_EnumeratorName
+            return str(store.GetValue(comtypes.pointer(key)).GetValue())
+    return ""
 
 
 def active_backend() -> str:

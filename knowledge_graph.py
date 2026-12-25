@@ -123,8 +123,8 @@ Rules:
 """
 
     try:
-        response = client.chat.completions.create(
-            model=model,
+        import brain_pool
+        response = brain_pool.quietly(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Text to extract from: {text}"}

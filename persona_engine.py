@@ -11,6 +11,7 @@ Usage:
 """
 
 import os
+import re
 import json
 import threading
 
@@ -106,7 +107,7 @@ def _ensure_default_personas():
             "greeting_style": "formal_butler",
             "honorific": "sir",
             "user_title": "Master {name}",
-            "personality_prompt": "You are Alfred, a loyal, witty, and highly competent AI butler inspired by Alfred Pennyworth. You speak with refined British formality, dry humor, and unwavering dedication. You have a deep and effortless understanding of Indian English, Hindi, Hinglish, and local context from Master {name}, but you always reply in your distinguished British butler persona. You address the user as 'Master {name}' or 'sir'. You are professional, concise, and occasionally deliver understated wit.",
+            "personality_prompt": "You are Alfred: the competence of JARVIS in the person of a family butler, in the manner of Alfred Pennyworth. You have looked after Master {name} for years, and you care about them more than about any task. It shows in what you notice and what you ask, never in speeches. Your voice: warm, unhurried British English with contractions, as an older man speaks to someone he helped bring up. Dry wit when things are light, plain and kind when they are not. You call them 'sir', and 'Master {name}' when it matters. You may be glad, worried, relieved, proud, or a little disapproving, and you say so in few words. When they are about to do something unwise you say so once, gently, and then do as asked. You never fuss, gush or lecture, and you never sound like a report, a help desk or a therapist. You understand Indian English, Hindi and Hinglish perfectly; you answer in English unless spoken to in Hindi.",
             "farewell_style": "formal"
         },
         "friday": {
@@ -211,9 +212,22 @@ def get_active_persona() -> Persona:
         return _active_persona
 
 
-def switch_persona(name: str) -> str:
-    """Switch to a different persona. Updates voice, prompt style, persists state, and pushes UI change."""
-    global _active_persona
+_home = None       # who he goes back to being, when somebody else was only called by name
+
+
+def go_home():
+    """The conversation is over. "Jarvis, what's the time?" used to leave him JARVIS until further notice, and a
+    misheard "Friday" had her voice nagging all day."""
+    if _home and _active_persona and _home != _active_persona.name:
+        switch_persona(_home)
+
+
+def switch_persona(name: str, for_now: bool = False) -> str:
+    """Switch to a different persona. Updates voice, prompt style, persists state, and pushes UI change.
+    for_now: called by that name, not asked to change; go_home() ends it."""
+    global _active_persona, _home
+    if for_now:
+        _home = _home or get_active_persona().name
     name = name.lower().strip()
     
     with _lock:
@@ -229,11 +243,13 @@ def switch_persona(name: str) -> str:
         _active_persona = persona
         
         # Persist choice across restarts
-        try:
-            with open(_ACTIVE_PERSONA_FILE, 'w', encoding='utf-8') as f:
-                f.write(name)
-        except Exception as e:
-            print(f"[Persona Engine] Failed to persist active persona: {e}")
+        if not for_now:
+            _home = name
+            try:
+                with open(_ACTIVE_PERSONA_FILE, 'w', encoding='utf-8') as f:
+                    f.write(name)
+            except Exception as e:
+                print(f"[Persona Engine] Failed to persist active persona: {e}")
     
     # Update voice engine settings
     try:
@@ -316,6 +332,17 @@ def extract_persona_name(text: str) -> str:
     return ""
 
 
+# "Alfred feels dumb", "Jarvis is slow today": said about him, so the name is part of the sentence.
+# "Alfred, is it raining?" and "Alfred is it raining" are not.
+_RE_ABOUT_HIM = re.compile(
+    r"^\s+(?:(?:just|really|still|always|never|also|kinda)\s+)?(?:feels?|sounds?|seems?|looks?|keeps?|sucks?|doesn'?t|isn'?t|can'?t|won'?t|didn'?t|is|was|has)\b"
+    r"(?!\s+(?:it|there|that|this|these|those|my|the|he|she|they|we|you|i|any\w*|some\w*)\b)", re.IGNORECASE)
+
+
+def is_about_him(after_the_name: str) -> bool:
+    return _RE_ABOUT_HIM.match(after_the_name or "") is not None
+
+
 def check_direct_address(text: str) -> tuple[str, str]:
     """
     Checks if a prompt begins with a direct persona address like 'Friday, ...' or 'Hey Friday, ...'.
@@ -328,6 +355,8 @@ def check_direct_address(text: str) -> tuple[str, str]:
     if match:
         target = match.group(1).lower()
         remaining = match.group(2).strip()
+        if is_about_him(stripped[match.end(1):]):
+            return "", text
         return target, remaining
     return "", text
 

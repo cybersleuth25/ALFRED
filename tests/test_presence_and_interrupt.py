@@ -27,7 +27,7 @@ def test_command_inside_an_interruption(phrase, command):
     assert b.command_from_interruption(phrase) == command
 
 
-def _run_worker(monkeypatch, partials, frames_after=(), transcript="", cancelling=True, voice=True, self_echo=False):
+def _run_worker(monkeypatch, partials, frames_after=(), transcript="", cancelling=True, voice=True, self_echo=False, look=None, his=""):
     """Run the barge-in worker against a scripted recogniser and microphone."""
     import aec_engine
     import voice_engine
@@ -45,7 +45,7 @@ def _run_worker(monkeypatch, partials, frames_after=(), transcript="", cancellin
 
         def read(self, n, exception_on_overflow=False):
             state["reads"] += 1
-            if state["stopped"]:
+            if state["stopped"] or state["paused"] > state["resumed"]:      # he is silent: only the room is left
                 return loud if next(after, "quiet") == "loud" else quiet
             return b"\x00\x04" * n      # rms 1024: a normal speaking voice, not a shout
 
@@ -94,13 +94,20 @@ def _run_worker(monkeypatch, partials, frames_after=(), transcript="", cancellin
     monkeypatch.setattr(b, "_last_interruption_phrase", "")
     monkeypatch.setattr(b, "SPEECH_BARGE_IN", True)
     monkeypatch.setattr(b, "_open_mic", lambda: (Stream(), None))
+    monkeypatch.setattr(b, "_speech_detector", lambda: None)        # the fake mic has loudness, not a voice
     monkeypatch.setattr(b, "_get_vosk_model", lambda: object())
     monkeypatch.setattr(b, "_transcribe", lambda pcm: transcript)
+    monkeypatch.setattr(b, "_look", lambda pcm: look if look is not None else transcript or partials[-1])
+    monkeypatch.setattr(aec_engine, "output_is_bluetooth", lambda: not cancelling)
+    monkeypatch.setattr(voice_engine, "recently_spoken", lambda: his)
     monkeypatch.setitem(sys.modules, "vosk", types.SimpleNamespace(KaldiRecognizer=Rec))
     monkeypatch.setattr(aec_engine, "InterruptGate", Gate)
     monkeypatch.setattr(aec_engine, "is_cancelling", lambda: cancelling)
     monkeypatch.setattr(voice_engine, "is_speaking", lambda: state["speaking"] or not state["stopped"])
-    monkeypatch.setattr(voice_engine, "is_self_echo", lambda t: self_echo)
+    monkeypatch.setattr(voice_engine, "is_self_echo", self_echo if callable(self_echo) else lambda t: self_echo)
+    state.update(paused=0, resumed=0)
+    monkeypatch.setattr(voice_engine, "pause_speaking", lambda: state.update(paused=state["paused"] + 1))
+    monkeypatch.setattr(voice_engine, "resume_speaking", lambda: state.update(resumed=state["resumed"] + 1))
     monkeypatch.setattr(voice_engine, "is_paused", lambda: False)
     monkeypatch.setattr(voice_engine, "stop_speaking", stop)
     monkeypatch.setattr(shared, "push_state", lambda s: None)
@@ -117,6 +124,54 @@ def test_just_talking_over_him_stops_him_and_keeps_the_whole_sentence(monkeypatc
     # the first three words triggered it; the command is everything that was said
     assert b.get_last_interruption_phrase() == "What about tomorrow's weather instead?"
     assert b.command_from_interruption(b.get_last_interruption_phrase()) == "What about tomorrow's weather instead?"
+
+
+def test_mishearing_his_own_voice_does_not_even_make_him_pause(monkeypatch):
+    """22 Dec: "Good evening, Master Mihir" came back as 'most of the', and the briefing ended there."""
+    state = _run_worker(monkeypatch, ["", "most of the", "", ""], transcript="Good evening, master me.",
+                        self_echo=lambda t: t.startswith("Good evening"))
+    assert (state["stopped"], state["paused"], state["resumed"]) == (0, 0, 0)
+    assert not b.was_interrupted()
+
+
+def test_through_a_loudspeaker_his_own_voice_never_stops_him(monkeypatch):
+    """22 Dec, Bluetooth speaker: four pauses of 2-6 s in one briefing, each to check on himself."""
+    his = "Good evening, Master Mihir. There are no events scheduled for today."
+    for look in ("good evening master mene", "have events scheduled for today", "world news world news", ""):
+        state = _run_worker(monkeypatch, ["", "good evening must", "hey have a when", "stop have events", "", ""], cancelling=False, look=look, his=his)
+        assert (state["stopped"], state["paused"]) == (0, 0)
+
+
+def test_through_a_loudspeaker_a_stop_word_he_did_not_say_himself_stops_him(monkeypatch):
+    talk = {"cancelling": False, "look": "events scheduled stop for today"}
+    assert _run_worker(monkeypatch, ["events", "stop for"], his="There are no events scheduled for today.", **talk)["stopped"] == 1
+    assert _run_worker(monkeypatch, ["events", "stop for"], his="Your bus stop is near.", **talk)["stopped"] == 0
+
+
+@pytest.mark.parametrize("transcript", ["", "bro pass me the charger"])
+def test_noise_and_talk_in_the_room_do_not_end_his_sentence(monkeypatch, transcript):
+    state = _run_worker(monkeypatch, ["", "and the bring this", ""], transcript=transcript)
+    assert (state["stopped"], state["paused"]) == (0, state["resumed"])
+
+
+def test_he_still_stops_when_transcription_is_down(monkeypatch):
+    state = _run_worker(monkeypatch, ["what about tomorrow"], transcript=None)
+    assert state["stopped"] == 1
+    assert b.take_interruption() == "what about tomorrow"
+
+
+def test_an_interruption_is_used_once(monkeypatch):
+    """It used to come back as the next command for ever, thousands of times a second."""
+    _run_worker(monkeypatch, ["what about tomorrow"], transcript="What about tomorrow?")
+    assert b.take_interruption() == "What about tomorrow?"
+    assert not b.was_interrupted()
+    import pathlib
+    source = (pathlib.Path(b.__file__).parent / "alfred.py").read_text(encoding="utf-8")
+    assert "get_last_interruption_phrase" not in source and source.count("take_interruption()") == source.count("was_interrupted():")
+
+
+def test_they_does_not_contain_the_stop_word_hey(monkeypatch):
+    assert _run_worker(monkeypatch, ["they said"])["stopped"] == 0
 
 
 def test_two_stray_words_do_not_interrupt(monkeypatch):

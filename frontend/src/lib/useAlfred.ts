@@ -146,6 +146,7 @@ const OUTAGE_MS = 5000;
 export function useAlfred() {
   const [orbState, setOrbState] = useState<OrbState>('idle');
   const [halted, setHalted] = useState(false);
+  const [notchOut, setNotchOut] = useState(false);
   const [paused, setPaused] = useState(false);
   const [connected, setConnected] = useState(false);
   // Only true once he has been out of reach for a while: the first second of every launch isn't an outage
@@ -163,6 +164,8 @@ export function useAlfred() {
   // Bumped whenever what he knows about the user changes, and when he is asked to show it
   const [factsVersion, setFactsVersion] = useState(0);
   const [factsAsked, setFactsAsked] = useState(0);
+  // Claude Code at work: `version` moves whenever a job changes, `asked` when the page should open by itself
+  const [coding, setCoding] = useState({ version: 0, asked: 0, started: 0 });
   const [persona, setPersona] = useState<Persona>(rememberedPersona);
   const lineId = useRef(0);
   // Outlives a stream reconnect: the notch only reacts to an alert whose id it hasn't seen
@@ -198,6 +201,9 @@ export function useAlfred() {
       .catch(() => undefined);
     get('/api/meeting/status')
       .then((d) => d && typeof d.active === 'boolean' && adoptMeeting(d))
+      .catch(() => undefined);
+    get('/api/island')
+      .then((d) => d && setNotchOut(d.on_desktop === true))
       .catch(() => undefined);
     get('/api/speech/status')
       .then((d) => {
@@ -248,6 +254,9 @@ export function useAlfred() {
           case 'omega':
             setFocus(data.value as FocusState);
             break;
+          case 'island':
+            setNotchOut(data.value === true);
+            break;
           case 'halted':
             setHalted(data.value === true);
             break;
@@ -291,6 +300,13 @@ export function useAlfred() {
           case 'facts':
             setFactsVersion((n) => n + 1);
             if (data.value === 'show') setFactsAsked((n) => n + 1);
+            break;
+          case 'coding':
+            setCoding((c) => ({
+              version: c.version + 1,
+              asked: c.asked + (data.value === 'show' ? 1 : 0),
+              started: c.started + (data.value === 'started' ? 1 : 0),
+            }));
             break;
           case 'approval':
             setApproval((data.value as PendingApproval | null) ?? null);
@@ -440,6 +456,8 @@ export function useAlfred() {
   return {
     orbState,
     halted,
+    /** The notch is on the desktop, so the one inside the app isn't needed */
+    notchOut,
     // a sentence that finished or was cut off can't still be paused
     paused: paused && orbState === 'speaking',
     connected,
@@ -456,6 +474,7 @@ export function useAlfred() {
     health,
     factsVersion,
     factsAsked,
+    coding,
     persona,
     switchPersona,
     toggleHalt,

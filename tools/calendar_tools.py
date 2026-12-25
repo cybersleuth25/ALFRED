@@ -13,9 +13,15 @@ Run `python google_calendar_auth.py` once to authorize.
 """
 
 import os
+import hashlib
 import json
 import re
+import subprocess
+import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone, time as dt_time
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 # Scopes required for read and write calendar access
@@ -28,11 +34,22 @@ CREDENTIALS_PATH = os.path.join(BASE_DIR, "credentials.json")
 
 REAUTH_COMMAND = r"venv\Scripts\python google_calendar_auth.py"
 
-# Set when Google rejects the refresh token (expired/revoked). Keyed to the
-# token file's mtime so a fresh `google_calendar_auth.py` run clears it without
-# a restart, and so a dead token isn't retried (and re-logged) on every call.
+# Set when Google itself says the sign-in is over. Keyed to the token file's mtime so a
+# fresh `google_calendar_auth.py` run clears it without a restart, and so a dead token
+# isn't retried (and re-logged) on every call.
 _auth_error: Optional[str] = None
 _auth_error_mtime: Optional[float] = None
+# What Google answers when signing in again is the only way out. Anything else (no internet, a hiccup at
+# Google) passes by itself: on 24 December the Wi-Fi dropped for a moment during a refresh, that was
+# remembered as "expired", and he told people so for the rest of the day.
+_SIGNED_OUT = ("invalid_grant", "invalid_client", "unauthorized_client", "deleted_client")
+_unreachable_at = 0.0
+_refresh_lock = threading.Lock()
+
+# When Google will end the sign-in, if it said so. It does only while the project is in "Testing" on the
+# Google Cloud console: seven days, whatever we do. A "Personal mode" project, or one "In production", has no such end.
+SIGN_IN_ENDS = Path.home() / ".alfred" / "calendar_sign_in.json"
+_HOW_TO_SIGN_IN = "Say \"sign in to my calendar\" and I'll open the page for you."
 
 
 def _token_mtime() -> Optional[float]:
@@ -52,15 +69,113 @@ def _known_auth_error() -> Optional[str]:
 
 
 def _record_auth_error(err: Exception) -> None:
-    global _auth_error, _auth_error_mtime
+    global _auth_error, _auth_error_mtime, _unreachable_at
     msg = str(err)
-    if "invalid_grant" in msg:
-        reason = "Google Calendar token has expired or been revoked"
-    else:
-        reason = f"Google Calendar token refresh failed ({msg[:120]})"
+    if not any(code in msg for code in _SIGNED_OUT):
+        _unreachable_at = time.time()
+        print(f"[Calendar] Couldn't reach Google ({type(err).__name__}: {msg[:120]}). Still signed in, so I'll try again next time.")
+        return
+    reason = ("Google Calendar token has expired or been revoked" if "invalid_grant" in msg
+              else f"Google Calendar refused the sign-in ({msg[:120]})")
     _auth_error = reason
     _auth_error_mtime = _token_mtime()
     print(f"[Calendar] {reason}. Re-authorise by running: {REAUTH_COMMAND}")
+
+
+def unreachable() -> bool:
+    """The last try failed on the way to Google, a moment ago: no answer, which is not "no events"."""
+    return time.time() - _unreachable_at < 120
+
+
+def why_not() -> str:
+    """Why there is no calendar just now, to be said aloud."""
+    if not os.path.exists(TOKEN_PATH):
+        return f"Your Google Calendar isn't connected yet. {_HOW_TO_SIGN_IN}"
+    if _known_auth_error():
+        return f"Google has signed me out of your calendar. {_HOW_TO_SIGN_IN}"
+    return "I can't reach Google just now, so I can't see your calendar. I'm still signed in, so it should be back in a moment."
+
+
+def _token_mark(refresh_token) -> str:
+    return hashlib.sha256((refresh_token or "").encode()).hexdigest()[:12]
+
+
+def _note_when_it_ends(refresh_token, seconds) -> None:
+    try:
+        if seconds:
+            SIGN_IN_ENDS.parent.mkdir(parents=True, exist_ok=True)
+            SIGN_IN_ENDS.write_text(json.dumps({"ends": time.time() + float(seconds), "token": _token_mark(refresh_token)}), encoding="utf-8")
+        else:
+            SIGN_IN_ENDS.unlink(missing_ok=True)
+    except (OSError, ValueError) as e:
+        print(f"[Calendar] Couldn't note when the sign-in ends: {e}")
+
+
+def sign_in_ends() -> Optional[datetime]:
+    """When Google will end this sign-in, or None if it hasn't said so."""
+    try:
+        note = json.loads(SIGN_IN_ENDS.read_text(encoding="utf-8"))
+        token = json.loads(Path(TOKEN_PATH).read_text(encoding="utf-8"))
+        return datetime.fromtimestamp(note["ends"]) if note["token"] == _token_mark(token.get("refresh_token")) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _refresh(creds) -> None:
+    """Like creds.refresh, and also hears how long the sign-in has left, which the library throws away."""
+    from google.auth.transport.requests import Request
+    ends_in = [None]
+
+    class Listening(Request):
+        def __call__(self, *args, **kwargs):
+            response = super().__call__(*args, **kwargs)
+            try:
+                ends_in[0] = json.loads(response.data).get("refresh_token_expires_in")
+            except Exception:
+                pass
+            return response
+
+    creds.refresh(Listening())
+    part = f"{TOKEN_PATH}.part"         # a whole file or none: other threads read it at any moment
+    with open(part, "w", encoding="utf-8") as token_file:
+        token_file.write(creds.to_json())
+    os.replace(part, TOKEN_PATH)
+    _note_when_it_ends(creds.refresh_token, ends_in[0])
+
+
+# ── Signing in again, without a terminal ──
+
+_signing_in: Optional[subprocess.Popen] = None
+
+
+def sign_in() -> str:
+    """Opens Google's sign-in page in the browser. The user signs in there; he says so when it is done."""
+    global _signing_in
+    if _signing_in is not None and _signing_in.poll() is None:
+        return "The Google page is already open in your browser. Sign in there and I'll do the rest."
+    if not os.path.exists(CREDENTIALS_PATH) and not os.getenv("GOOGLE_CLIENT_ID"):
+        return "I can't open it: the credentials file from Google is missing from my folder. The notes at the top of google calendar auth say how to get it."
+    before = _token_mtime()
+    _signing_in = subprocess.Popen(
+        [sys.executable, "-u", os.path.join(BASE_DIR, "google_calendar_auth.py")], cwd=BASE_DIR, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    threading.Thread(target=_see_it_through, args=(_signing_in, before), daemon=True, name="CalendarSignIn").start()
+    return "I've opened Google's page in your browser. Choose your account and allow the calendar. If it says the app isn't verified, that's only me: press Advanced, then continue."
+
+
+def _see_it_through(process, before, patience: float = 300):
+    import shared
+    try:
+        process.wait(timeout=patience)
+    except subprocess.TimeoutExpired:
+        process.kill()
+    if _token_mtime() == before:
+        shared.push_log("The calendar sign-in wasn't finished. Say \"sign in to my calendar\" to try again.", "System")
+        return
+    SIGN_IN_ENDS.unlink(missing_ok=True)
+    print("[Calendar] Signed in again.")
+    shared.safe_speak("That's your calendar back. Thank you.")
 
 
 def get_calendar_auth_status() -> Dict[str, Any]:
@@ -72,6 +187,10 @@ def get_calendar_auth_status() -> Dict[str, Any]:
         return {"ok": False, "detail": f"{err}."}
     if not is_calendar_authenticated():
         return {"ok": False, "detail": "token.json is unreadable or has no refresh token."}
+    ends = sign_in_ends()
+    if ends:
+        return {"ok": True, "detail": f"Google Calendar linked. Google ends this sign-in on {ends.strftime('%A %d %B').replace(' 0', ' ')}, "
+                                      "because the project is in Testing mode on the Google Cloud console."}
     return {"ok": True, "detail": "Google Calendar linked."}
 
 
@@ -94,18 +213,16 @@ def _get_service():
 
     try:
         from google.oauth2.credentials import Credentials
-        from google.auth.transport.requests import Request
         from googleapiclient.discovery import build
 
-        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                with open(TOKEN_PATH, 'w', encoding='utf-8') as token_file:
-                    token_file.write(creds.to_json())
-            except Exception as e:
-                _record_auth_error(e)
-                return None
+        with _refresh_lock:
+            creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+            if creds and creds.expired and creds.refresh_token:
+                try:
+                    _refresh(creds)
+                except Exception as e:
+                    _record_auth_error(e)
+                    return None
 
         if creds and creds.valid:
             return build('calendar', 'v3', credentials=creds, cache_discovery=False)
@@ -331,12 +448,6 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
     - days: Number of days to include starting from the query_date (default 1).
     - max_results: Maximum events to return (default 20).
     """
-    service = _get_service()
-    if not service:
-        if not os.path.exists(TOKEN_PATH):
-            return "Google Calendar is not linked yet. Please run 'python google_calendar_auth.py' to connect your Google & Samsung Calendar."
-        return f"Google Calendar access has expired or been revoked. Please re-run '{REAUTH_COMMAND}'."
-
     try:
         days = int(days)
         max_results = int(max_results)
@@ -345,6 +456,12 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
         max_results = 20
 
     start_dt, end_dt, date_label = _resolve_query_time_range(query_date, days)
+    import plans_engine
+    also = plans_engine.also_between(start_dt, end_dt)      # what they told him and didn't want written down
+
+    service = _get_service()
+    if not service:
+        return f"{why_not()} {also}".strip()
 
     # Convert to UTC ISO format for API
     local_tz = datetime.now().astimezone().tzinfo
@@ -386,7 +503,7 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
                 continue
 
         if not all_items:
-            return f"You have no events scheduled for {date_label}."
+            return f"Your calendar is empty for {date_label}. {also}" if also else f"You have no events scheduled for {date_label}."
 
         # Sort all items by start time
         def _get_sort_key(item):
@@ -410,56 +527,82 @@ def get_calendar_events(query_date: str = "", days: int = 1, max_results: int = 
             elif meet_link:
                 line += f" [Google Meet]"
             lines.append(line)
+        if also:
+            lines.append(also)
 
         return "\n".join(lines)
     except Exception as e:
         return f"Error retrieving calendar events for {date_label}: {e}"
 
 
-def list_upcoming_events(hours: int = 6, max_results: int = 20) -> List[Dict[str, Any]]:
+def events_between(start: datetime, end: datetime, max_results: int = 50) -> Optional[List[Dict[str, Any]]]:
     """
-    Structured upcoming events (for proactive_engine, not for speaking):
-    [{"id", "summary", "start": aware datetime, "location", "meet"}]. All-day events are skipped.
-    Returns [] when the calendar isn't linked or the request fails.
+    What is in the calendars between two moments (aware datetimes), for his own use, not for speaking:
+    [{"id", "summary", "start", "end": aware datetimes, "all_day", "location", "meet", "recurring", "birthday"}].
+    None when he couldn't look, which is not the same as [] for nothing there. Public holidays are left out.
     """
     service = _get_service()
     if not service:
-        return []
-    now = datetime.now(timezone.utc)
-    out, seen = [], set()
+        return None
     calendar_ids = ['primary']
     try:
         for cal in service.calendarList().list().execute().get('items', []):
-            if cal.get('id') and cal['id'] != 'primary' and cal.get('selected', True):
+            if cal.get('id') and cal['id'] != 'primary' and cal.get('selected', True) and '#holiday@' not in cal['id']:
                 calendar_ids.append(cal['id'])
     except Exception:
         pass
+    out, seen, answered = [], set(), False
     for cal_id in calendar_ids:
         try:
             items = service.events().list(
-                calendarId=cal_id, timeMin=now.isoformat(), timeMax=(now + timedelta(hours=hours)).isoformat(),
+                calendarId=cal_id, timeMin=start.isoformat(), timeMax=end.isoformat(),
                 maxResults=max_results, singleEvents=True, orderBy='startTime',
             ).execute().get('items', [])
+            answered = True
         except Exception:
             continue
         for item in items:
-            start = item.get('start', {}).get('dateTime')
-            if not start or item.get('id') in seen or item.get('status') == 'cancelled':
+            if item.get('id') in seen or item.get('status') == 'cancelled':
                 continue
             seen.add(item.get('id'))
             try:
-                start_dt = datetime.fromisoformat(start.replace('Z', '+00:00'))
+                times = [_event_moment(item.get(k, {})) for k in ('start', 'end')]
             except ValueError:
+                continue
+            if times[0] is None:
                 continue
             out.append({
                 "id": item.get('id'),
                 "summary": item.get('summary', 'Untitled event'),
-                "start": start_dt,
+                "start": times[0],
+                "end": times[1] or times[0],
+                "all_day": 'date' in item.get('start', {}),
                 "location": item.get('location', ''),
                 "meet": bool(item.get('hangoutLink')),
+                "recurring": bool(item.get('recurringEventId')),
+                "birthday": item.get('eventType') == 'birthday' or bool(re.search(r"\bbirthday\b", item.get('summary', ''), re.IGNORECASE)),
             })
+    if not answered:
+        global _unreachable_at
+        _unreachable_at = time.time()
+        return None
     out.sort(key=lambda e: e["start"])
     return out
+
+
+def _event_moment(when: Dict[str, str]) -> Optional[datetime]:
+    if when.get('dateTime'):
+        return datetime.fromisoformat(when['dateTime'].replace('Z', '+00:00'))
+    return datetime.fromisoformat(when['date']).astimezone() if when.get('date') else None
+
+
+def list_upcoming_events(hours: int = 6, max_results: int = 20) -> List[Dict[str, Any]]:
+    """
+    Structured upcoming events (for proactive_engine, not for speaking), as in events_between.
+    All-day events are skipped. Returns [] when the calendar isn't linked or the request fails.
+    """
+    now = datetime.now(timezone.utc)
+    return [e for e in events_between(now, now + timedelta(hours=hours), max_results) or [] if not e["all_day"]]
 
 
 _cached_user_timezone = None
@@ -481,12 +624,37 @@ def _get_primary_timezone(service) -> str:
     return "Asia/Kolkata"
 
 
+def add_event(title: str, start: datetime, minutes: int = 60, all_day: bool = False, remind_minutes=(),
+              description: str = "", location: str = "") -> Dict[str, Any]:
+    """Puts one event in the primary calendar and returns it as Google saved it. Raises if it couldn't.
+    remind_minutes: how long before (for a whole day: before its midnight); none means the calendar's usual reminder."""
+    service = _get_service()
+    if not service:
+        raise ConnectionError(why_not())
+    body: Dict[str, Any] = {'summary': title, 'description': description}
+    if location:
+        body['location'] = location
+    if all_day:
+        body['start'] = {'date': start.date().isoformat()}
+        body['end'] = {'date': (start.date() + timedelta(days=1)).isoformat()}
+    else:
+        if start.tzinfo is None:
+            start = start.astimezone()
+        user_tz = _get_primary_timezone(service)
+        body['start'] = {'dateTime': start.isoformat(), 'timeZone': user_tz}
+        body['end'] = {'dateTime': (start + timedelta(minutes=minutes)).isoformat(), 'timeZone': user_tz}
+    if remind_minutes:
+        body['reminders'] = {'useDefault': False, 'overrides': [{'method': 'popup', 'minutes': int(m)} for m in remind_minutes]}
+    return service.events().insert(calendarId='primary', body=body).execute()
+
+
 def create_calendar_event(
     title: str,
     start_time: str,
     duration_minutes: int = 60,
     description: str = "",
-    location: str = ""
+    location: str = "",
+    all_day: bool = False
 ) -> str:
     """
     Creates a new event on your Google Calendar (syncs with Samsung Calendar).
@@ -497,53 +665,32 @@ def create_calendar_event(
     - duration_minutes: Duration in minutes (default 60)
     - description: Optional event notes
     - location: Optional location or meeting link
+    - all_day: True when the user gave a day but no time
     """
-    service = _get_service()
-    if not service:
-        return "Google Calendar is not linked yet. Please run 'python google_calendar_auth.py' first."
-
     try:
         duration_minutes = int(duration_minutes)
     except Exception:
         duration_minutes = 60
+    all_day = str(all_day).strip().lower() in ("true", "1", "yes")
 
+    if not os.path.exists(TOKEN_PATH) or _known_auth_error():
+        return why_not()
     try:
         start_dt = _parse_time_input(start_time)
-        end_dt = start_dt + timedelta(minutes=duration_minutes)
     except Exception as e:
         return f"Failed to parse event time: {e}"
 
-    # Get valid IANA timezone (e.g. Asia/Kolkata)
-    user_tz = _get_primary_timezone(service)
-
-    # Attach local system timezone offset
-    if start_dt.tzinfo is None:
-        local_tz = datetime.now().astimezone().tzinfo
-        start_dt = start_dt.replace(tzinfo=local_tz)
-        end_dt = end_dt.replace(tzinfo=local_tz)
-
-    event_body: Dict[str, Any] = {
-        'summary': title,
-        'description': description,
-        'start': {
-            'dateTime': start_dt.isoformat(),
-            'timeZone': user_tz,
-        },
-        'end': {
-            'dateTime': end_dt.isoformat(),
-            'timeZone': user_tz,
-        },
-    }
-
-    if location:
-        event_body['location'] = location
-
     try:
-        created_event = service.events().insert(calendarId='primary', body=event_body).execute()
-        time_str = start_dt.strftime("%A, %b %d at %I:%M %p").replace(" 0", " ")
-        return f"Event '{title}' has been successfully scheduled for {time_str} ({duration_minutes} minutes) on your Google & Samsung Calendar."
+        add_event(title, start_dt, duration_minutes, all_day, (), description, location)
+    except ConnectionError as e:
+        return str(e)
     except Exception as e:
         return f"Error creating calendar event: {e}"
+    if all_day:
+        day = start_dt.strftime("%A, %b %d").replace(" 0", " ")
+        return f"Event '{title}' has been successfully scheduled for {day} (all day) on your Google & Samsung Calendar."
+    time_str = start_dt.strftime("%A, %b %d at %I:%M %p").replace(" 0", " ")
+    return f"Event '{title}' has been successfully scheduled for {time_str} ({duration_minutes} minutes) on your Google & Samsung Calendar."
 
 
 def delete_calendar_event(query: str) -> str:
@@ -553,7 +700,7 @@ def delete_calendar_event(query: str) -> str:
     """
     service = _get_service()
     if not service:
-        return "Google Calendar is not linked yet. Please run 'python google_calendar_auth.py'."
+        return why_not()
 
     query_clean = query.strip().lower()
 
@@ -600,9 +747,12 @@ def get_today_events_summary() -> str:
     Generates a concise 1-sentence schedule summary for the morning briefing or status checks.
     Returns empty string if no events or unlinked.
     """
+    import plans_engine
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    also = plans_engine.also_between(midnight, midnight + timedelta(hours=23, minutes=59))
     service = _get_service()
     if not service:
-        return ""
+        return also
 
     try:
         local_now = datetime.now()
@@ -620,7 +770,7 @@ def get_today_events_summary() -> str:
 
         items = events_result.get('items', [])
         if not items:
-            return "No scheduled calendar events for today."
+            return also or "No scheduled calendar events for today."
 
         count = len(items)
         first_event = items[0]
@@ -632,12 +782,13 @@ def get_today_events_summary() -> str:
             time_part = f" at {dt.strftime('%I:%M %p').lstrip('0')}"
 
         if count == 1:
-            return f"You have 1 calendar event today: '{first_title}'{time_part}."
+            said = f"You have 1 calendar event today: '{first_title}'{time_part}."
         elif count == 2:
             second_title = items[1].get('summary', 'an event')
-            return f"You have 2 events today: '{first_title}'{time_part} and '{second_title}'."
+            said = f"You have 2 events today: '{first_title}'{time_part} and '{second_title}'."
         else:
-            return f"You have {count} events on your schedule today, beginning with '{first_title}'{time_part}."
+            said = f"You have {count} events on your schedule today, beginning with '{first_title}'{time_part}."
+        return f"{said} {also}".strip()
     except Exception as e:
         print(f"[Calendar] Briefing summary error: {e}")
         return ""
@@ -649,7 +800,7 @@ def detect_schedule_conflicts(date_str: str = "today") -> str:
     """
     service = _get_service()
     if not service:
-        return "Google Calendar is not linked. Please run 'python google_calendar_auth.py'."
+        return why_not()
 
     try:
         start_dt, end_dt, date_label = _resolve_query_time_range(date_str, 1)
@@ -704,7 +855,7 @@ def find_focus_slots(date_str: str = "today", min_minutes: int = 60) -> str:
     """
     service = _get_service()
     if not service:
-        return "Google Calendar is not linked."
+        return why_not()
 
     try:
         start_dt, end_dt, date_label = _resolve_query_time_range(date_str, 1)

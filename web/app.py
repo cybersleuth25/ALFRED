@@ -1,6 +1,8 @@
 import os
 import sys
 
+os.environ.setdefault("TQDM_DISABLE", "1")      # progress bars fill the log with thousands of lines
+
 # ── Startup guard (runs before any heavy import) ──
 # 1. Always run on the project venv, where the dependencies live.
 # 2. Only one backend at a time: a second launch opens the running one instead.
@@ -32,9 +34,22 @@ if __name__ == '__main__':
 # lost, which hides what the voice loop heard. Keep it in logs/console.log instead.
 if sys.stdout is None or os.getenv("ALFRED_CONSOLE_LOG", "").lower() == "true":
     class _TimestampedLog:
+        LIMIT = 20 * 1024 * 1024      # per file, one old one kept: a line repeating in a loop must not fill the disk
+
         def __init__(self, path):
+            self._path = path
             self._f = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+            self._size = os.path.getsize(path)
             self._at_line_start = True
+
+        def _start_over(self):
+            self._size = 0
+            try:
+                self._f.close()
+                os.replace(self._path, self._path + ".1")
+            except OSError:
+                pass            # someone has it open: carry on in the same file
+            self._f = open(self._path, "a", encoding="utf-8", errors="replace", buffering=1)
 
         def write(self, text):
             from datetime import datetime as _dt
@@ -43,6 +58,9 @@ if sys.stdout is None or os.getenv("ALFRED_CONSOLE_LOG", "").lower() == "true":
                     self._f.write(_dt.now().strftime("[%H:%M:%S] "))
                 self._f.write(piece.replace("\r", "\n"))
                 self._at_line_start = piece.endswith(("\n", "\r"))
+            self._size += len(text) + 12
+            if self._size > self.LIMIT:
+                self._start_over()
             return len(text)
 
         def flush(self):
@@ -221,7 +239,7 @@ def _probe_calendar():
     from tools import calendar_tools
     status = calendar_tools.get_calendar_auth_status()
     return {"ok": status["ok"], "detail": status["detail"],
-            "fix": None if status["ok"] else calendar_tools.REAUTH_COMMAND}
+            "fix": None if status["ok"] else f"{calendar_tools.why_not()}"}
 
 
 def _probe_telegram():
@@ -295,6 +313,47 @@ def get_health(force: bool = False) -> dict:
 @app.get("/api/health")
 async def api_health():
     return JSONResponse(await asyncio.to_thread(get_health))
+
+@app.get("/api/coding")
+async def api_coding(request: Request, job: int = 0):
+    """What Claude Code is doing, for the Work page. It holds the user's source code, so unlike other reads it needs the token."""
+    if not secrets.compare_digest(request.headers.get(TOKEN_HEADER, ""), SESSION_TOKEN):
+        return JSONResponse({"error": "Missing or invalid session token"}, status_code=403)
+    from tools import coding_jobs, show_project
+    seen = await asyncio.to_thread(coding_jobs.view, job)
+    return JSONResponse({**seen, "showing": show_project.now_showing()})
+
+
+_CODING_BUTTONS = {
+    "show": lambda n, project: ("show_project", {"project": project}),
+    "stop": lambda n, project: ("coding_jobs", {"action": "stop", "job": n}),
+    "open": lambda n, project: ("coding_jobs", {"action": "open", "job": n}),
+    "keep": lambda n, project: ("finish_coding_job", {"keep": True, "job": n}),
+    "discard": lambda n, project: ("finish_coding_job", {"keep": False, "job": n}),
+    "close": lambda n, project: ("stop_showing", {}),
+}
+
+
+@app.get("/api/coding/now")
+async def api_coding_now():
+    """Which project Claude Code is on, for the notch: a name and a state, none of the code."""
+    from tools import coding_jobs
+    return JSONResponse({"job": await asyncio.to_thread(coding_jobs.brief), "now": time.time()})
+
+
+@app.post("/api/coding")
+async def api_coding_button(request: Request):
+    """The buttons on the Work page. They go the same way as his spoken words, approval included."""
+    from tools import coding_jobs, core_tools
+    data = await request.json()
+    job = coding_jobs._pick(int(data.get("job") or 0))
+    button = _CODING_BUTTONS.get(data.get("action"))
+    if button is None or job is None:
+        return JSONResponse({"error": "Unknown action or job"}, status_code=400)
+    said = str(await asyncio.to_thread(core_tools.execute_tool, *button(job["number"], job["name"])))
+    asks = said.startswith("CONFIRMATION REQUIRED")
+    return JSONResponse({"asks": asks, "ok": asks or not said.startswith("Error"), "said": re.sub(r"^(?:CONFIRMATION REQUIRED|Error): ", "", said)})
+
 
 @app.get("/api/jobs")
 async def api_jobs():
@@ -1117,17 +1176,8 @@ async def api_speech_pause():
 async def api_speech_stop():
     """Immediately halts Alfred's speech, clears caption, pauses the main loop, and stops the camera."""
     try:
-        import voice_engine
         import shared
-        voice_engine.stop_speaking()
-        shared.push_pause_state(False)  # a stopped sentence is no longer "paused"
-        shared.alfred_halted = True
-        shared.push_state("idle")
-        shared.push_caption("")
-        try:
-            shared.event_queue.put_nowait({"type": "halted", "value": True})
-        except Exception:
-            pass
+        shared.set_muted(True)
         return JSONResponse({"stopped": True, "halted": True})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -1137,12 +1187,7 @@ async def api_speech_resume():
     """Clears the halted flag so Alfred's main loop resumes listening, and restarts the camera."""
     try:
         import shared
-        shared.alfred_halted = False
-        shared.push_state("listening")
-        try:
-            shared.event_queue.put_nowait({"type": "halted", "value": False})
-        except Exception:
-            pass
+        shared.set_muted(False)
         return JSONResponse({"halted": False})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -1168,16 +1213,9 @@ def _shut_down_everything():
         from tools import terminal_tools
         for job in terminal_tools.running_jobs():
             terminal_tools.background_jobs("stop", job.number)
-
-    def notch():
-        for p in psutil.process_iter(["name"]):
-            if (p.info["name"] or "").lower().startswith("python"):
-                try:
-                    if any(os.path.normcase(a) == os.path.normcase(os.path.join(_ROOT, "desktop_island.py")) for a in p.cmdline()) or (
-                            "desktop_island.py" in p.cmdline() and os.path.normcase(p.cwd()) == os.path.normcase(_ROOT)):
-                        p.kill()
-                except psutil.Error:
-                    pass
+        from tools import coding_jobs, show_project
+        coding_jobs.stop_all()
+        show_project.stop_showing()
 
     def camera():
         engine = sys.modules.get("security_engine")
@@ -1186,7 +1224,7 @@ def _shut_down_everything():
             if engine._daemon_thread:
                 engine._daemon_thread.join(timeout=2.5)
 
-    for name, fn in (("voice", voice), ("terminal jobs", jobs), ("notch", notch), ("camera", camera)):
+    for name, fn in (("voice", voice), ("terminal jobs", jobs), ("notch", _close_notch), ("camera", camera)):
         step(name, fn)
     sys.stdout.flush()
     os._exit(0)
@@ -1195,8 +1233,9 @@ def _shut_down_everything():
 @app.get('/api/shutdown')
 async def api_shutdown_preview():
     """What closing him now would interrupt."""
-    from tools import terminal_tools
-    return JSONResponse({"jobs": [j.purpose or j.command[:90] for j in terminal_tools.running_jobs()]})
+    from tools import coding_jobs, terminal_tools
+    return JSONResponse({"jobs": [j.purpose or j.command[:90] for j in terminal_tools.running_jobs()]
+                         + [f"Claude Code in {j['name']}: {j['task'][:70]}" for j in coding_jobs.running()]})
 
 
 @app.post('/api/shutdown')
@@ -1207,14 +1246,48 @@ async def api_shutdown():
 
 
 _island_process = None
+_NOTCH_CHOICE = os.path.join(os.path.expanduser("~"), ".alfred", "notch.json")     # desktop_island.py writes it too, when he is put away there
 
-@app.post('/api/island/launch')
-async def api_island_launch():
-    """Starts the desktop notch (desktop_island.py) if it isn't already running."""
+
+def _notch_on_desktop() -> bool:
+    return _island_process is not None and _island_process.poll() is None
+
+
+def _notch_wanted() -> bool:
+    """He comes out onto the desktop with the app, unless the user put him away."""
+    try:
+        with open(_NOTCH_CHOICE, encoding="utf-8") as f:
+            return json.load(f).get("on_desktop") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def _remember_notch(on_desktop: bool):
+    try:
+        os.makedirs(os.path.dirname(_NOTCH_CHOICE), exist_ok=True)
+        with open(_NOTCH_CHOICE, "w", encoding="utf-8") as f:
+            json.dump({"on_desktop": on_desktop}, f)
+    except OSError as e:
+        print(f"[Notch] Couldn't remember that: {e}")
+
+
+def _close_notch():
+    for p in psutil.process_iter(["name"]):
+        if (p.info["name"] or "").lower().startswith("python"):
+            try:
+                if any(os.path.normcase(a) == os.path.normcase(os.path.join(_ROOT, "desktop_island.py")) for a in p.cmdline()) or (
+                        "desktop_island.py" in p.cmdline() and os.path.normcase(p.cwd()) == os.path.normcase(_ROOT)):
+                    p.kill()
+            except psutil.Error:
+                pass
+
+
+def _open_notch() -> bool:
+    """Start the desktop notch (desktop_island.py) if it isn't already running."""
     global _island_process
     import subprocess, sys
-    if _island_process and _island_process.poll() is None:
-        return JSONResponse({"status": "already_running"})
+    if _notch_on_desktop():
+        return False
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     venv_py = os.path.join(root, "venv", "Scripts", "pythonw.exe")
     python = venv_py if os.path.exists(venv_py) else sys.executable
@@ -1222,7 +1295,41 @@ async def api_island_launch():
     if os.getenv("ALFRED_APP_WINDOW") == "true":
         import jarvis_app
         jarvis_app.tie_to_this_process(_island_process)     # so it goes with him even if he crashes
-    return JSONResponse({"status": "launched"})
+    process = _island_process
+
+    def watch():
+        process.wait()
+        shared.event_queue.put({"type": "island", "value": False})      # the one inside the app takes over again
+    threading.Thread(target=watch, daemon=True).start()
+    shared.event_queue.put({"type": "island", "value": True})
+    return True
+
+
+@app.get('/api/island')
+async def api_island():
+    return JSONResponse({"on_desktop": _notch_on_desktop()})
+
+
+@app.post('/api/island/launch')
+async def api_island_launch():
+    launched = _open_notch()
+    await asyncio.to_thread(_remember_notch, True)
+    return JSONResponse({"status": "launched" if launched else "already_running"})
+
+
+@app.post('/api/island/close')
+async def api_island_close():
+    await asyncio.to_thread(_remember_notch, False)
+    await asyncio.to_thread(_close_notch)
+    return JSONResponse({"status": "closed"})
+
+
+@app.post('/api/calendar/sign-in')
+async def api_calendar_sign_in():
+    """Opens Google's sign-in page in the browser; the user does the rest there."""
+    from tools import calendar_tools
+    return JSONResponse({"said": await asyncio.to_thread(calendar_tools.sign_in)})
+
 
 @app.get('/api/approval')
 async def api_approval_status():
@@ -1561,14 +1668,43 @@ def _parse_now_playing(result: str) -> dict:
     return out
 
 
+_playing_seen = (0.0, None)
+_playing_lock = asyncio.Lock()
+
+
 @app.get('/api/spotify/now_playing')
 async def api_spotify_now_playing():
     """Returns what is currently playing on Spotify (with progress_ms/duration_ms when known)."""
-    try:
-        from tools.core_tools import get_now_playing
-        return JSONResponse(_parse_now_playing(await asyncio.to_thread(get_now_playing)))
-    except Exception as e:
-        return JSONResponse({"playing": False, "error": str(e)})
+    global _playing_seen
+    # The app and the desktop notch both ask every few seconds: Spotify hears about it once
+    async with _playing_lock:
+        at, seen = _playing_seen
+        age = time.monotonic() - at
+        if seen is None or age > 4:
+            try:
+                from tools.core_tools import get_now_playing
+                seen = _parse_now_playing(await asyncio.to_thread(get_now_playing))
+            except Exception as e:
+                return JSONResponse({"playing": False, "error": str(e)})
+            _playing_seen, age = (time.monotonic(), seen), 0
+    if seen.get("playing") and "progress_ms" in seen:
+        seen = {**seen, "progress_ms": min(seen["duration_ms"], seen["progress_ms"] + int(age * 1000))}
+    return JSONResponse(seen)
+
+
+@app.post('/api/spotify/control')
+async def api_spotify_control(request: Request):
+    """The music buttons on the notch."""
+    global _playing_seen
+    from tools import core_tools
+    act = {"pause": core_tools.spotify_pause, "resume": core_tools.spotify_resume,
+           "next": core_tools.spotify_skip, "previous": core_tools.spotify_previous}.get((await request.json()).get("action"))
+    if act is None:
+        return JSONResponse({"error": "Unknown action"}, status_code=400)
+    said = str(await asyncio.to_thread(act))
+    _playing_seen = (0.0, None)
+    ok = not said.startswith(("Could not", "Failed", "Spotify playback access"))
+    return JSONResponse({"ok": ok, "said": said})
 
 # ==========================================
 # Geospatial Tracker WebSockets
@@ -1678,6 +1814,8 @@ if __name__ == '__main__':
     
     if os.getenv("ALFRED_APP_WINDOW") == "true":
         # jarvis_app.py has a window of its own and stops this process when it is closed
+        if _notch_wanted():
+            _open_notch()
         while True:
             time.sleep(3600)
 

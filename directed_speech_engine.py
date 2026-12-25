@@ -19,6 +19,8 @@ import re
 import os
 import time
 import shared
+import care_engine
+import plans_engine
 
 # ── Explicit Assistant Vocatives & Wake Identifiers ──
 ASSISTANT_IDENTIFIERS = frozenset([
@@ -69,7 +71,22 @@ _RE_ASSISTANT_NAME = re.compile(r"\b(?:alfred|jarvis|alford|elfred|alfie|tarvis|
 _RE_VOCATIVE_WORD = re.compile(
     r"(?:^|\b(?:hey|hi|ok|okay|yo|suno|hello)\s+)(?:friday|assistant|computer)\b"   # "friday, play..." / "hey computer"
     r"|,\s*(?:friday|assistant|computer)[.!?]?$")                                    # "what's next, friday?"
+_RE_ASKS = re.compile(r"^(?:(?:and|so|ok|okay|also|then|but)\s+)?(?:any|is|are|was|were|do|does|did|will|have|has|should|may|shall|kya|kaun|kab|kahan|kaise|kitna)\b")
 _RE_FRIDAY_THE_DAY = re.compile(r"\b(?:on|this|next|last|every|by|till|until|before|after|is|it's|its)\s+friday\b")
+
+
+_RE_PAL = re.compile(r"\b(?:man|bro|dude|yaar|bhai)\b")
+
+
+def _is_work_for_him(text: str) -> bool:
+    """"Add a robot to play when I am alone", with the game open; and anything he has to be told twice."""
+    if re.match(r"^(?:no |but |alfred )?i (?:said|told you|asked you)\b", text.strip(), re.IGNORECASE):
+        return True
+    try:
+        from tools import coding_jobs
+        return coding_jobs.understand(text) is not None
+    except Exception:
+        return False
 
 
 def names_assistant(lower: str) -> bool:
@@ -165,6 +182,17 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
     has_side_voc = any(bool(re.search(pat, lower)) for pat in SIDE_TALK_VOCATIVES)
     has_side_pat = any(bool(re.search(pat, lower)) for pat in SIDE_TALK_PATTERNS)
 
+    # Just called, or in the middle of talking with him and nobody else about: then "man" and "bro" are him
+    if has_side_voc and getattr(shared, 'alfred_awake', False) and not any(re.search(pat, _RE_PAL.sub("", lower)) for pat in SIDE_TALK_VOCATIVES):
+        facing, others = presence()
+        try:
+            import voice_engine
+            since = time.time() - voice_engine.get_last_spoken_time()
+        except Exception:
+            since = 1e9
+        if not others and facing is not False and (getattr(shared, 'awaiting_first_command', False) or since <= 20):
+            has_side_voc = False
+
     # ── SIGNAL 2b: Active Conversation Mode ──
     # If Alfred is currently awake and awaiting user command in an active conversational turn,
     # and no human-addressed vocative or phone pattern is present, treat as directed!
@@ -175,6 +203,8 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
             # to an assistant, or it is a prompt reply to what the assistant just said.
             facing, others = presence()
             alone = not others and facing is not False
+            if getattr(shared, 'awaiting_first_command', False):
+                return True, "just_called", 0.9
             if any(re.search(pat, lower) for pat in ASSISTANT_COMMAND_PATTERNS):
                 return True, "active_conversation_command", 0.88 if alone else 0.85
             try:
@@ -182,10 +212,24 @@ def is_speech_directed(text: str, context: dict = None) -> tuple[bool, str, floa
                 since = time.time() - voice_engine.get_last_spoken_time()
             except Exception:
                 since = 1e9
-            if since <= ATTENTIVE_WINDOW_SECONDS:
+            if since <= (max(ATTENTIVE_WINDOW_SECONDS, 20.0) if alone else ATTENTIVE_WINDOW_SECONDS):
                 # Alone, a reply can be a full sentence or a question; in company, only a short one.
                 if len(words) <= (8 if alone else 6) or (alone and lower.endswith("?")):
                     return True, f"reply_to_assistant ({since:.1f}s)", 0.80 if alone else 0.75
+            if alone and (lower.endswith("?") or _RE_ASKS.search(lower)):
+                return True, "question_in_conversation", 0.80
+            # "I said, won't you ask how I am?" and "I'm so tired" were dropped here as talk for somebody else
+            if alone and _is_work_for_him(text):
+                return True, "work_for_him", 0.85
+            # He asked how the test went; the answer may well be a long one
+            if alone and since <= 40 and plans_engine.awaiting_answer():
+                return True, "answers_his_question", 0.85
+            if alone and plans_engine.read(text):
+                return True, "told_him_of_a_plan", 0.80
+            if alone and care_engine.about_them(lower):
+                return True, "told_him_how_they_are", 0.80
+            if alone and since <= 45 and len(words) <= 12 and re.search(r"\b(?:you|your|you're)\b", lower):
+                return True, "talking_to_him", 0.75
             if alone:
                 return False, "not_addressed_to_assistant", 0.70
             why = "company_in_room" if others else "turned_away_from_screen"

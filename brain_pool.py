@@ -25,6 +25,16 @@ _GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/comp
 # "this call was made by another model"
 _NO_SIGNATURE = {"google": {"thought_signature": "skip_thought_signature_validator"}}
 
+_RE_SECOND_ANSWER = re.compile(r"(?<=[a-z]{2}[.!?])(?=(?:[A-Z][a-z]+|I)(?:\s|[\u2019'][a-z]))")
+
+
+def second_answer_at(text: str) -> int:
+    """The model sometimes gives its answer twice in one breath, with nothing between: "...a very niche reference.I'm
+    not finding any...". Where the second one starts, or 0."""
+    m = _RE_SECOND_ANSWER.search(text)
+    return m.start() if m else 0
+
+
 _resting = {}                     # model -> when it may be asked again
 _lock = threading.Lock()
 
@@ -44,12 +54,19 @@ class GeminiClient:
         self.chat = NS(completions=self)
 
     def create(self, **kw):
+        if kw.get("stream"):
+            return self._stream(**kw)
+        said = "".join(c.choices[0].delta.content or "" for c in self._stream(**kw))
+        return NS(choices=[NS(message=NS(content=said, tool_calls=None))])
+
+    def _stream(self, **kw):
         import httpx
         if self._http is None:
-            self._http = httpx.Client(timeout=httpx.Timeout(30, connect=5))
-        body = {k: v for k, v in kw.items() if k in ("model", "tools", "tool_choice", "temperature", "max_tokens", "reasoning_effort")}
+            self._http = httpx.Client(timeout=httpx.Timeout(30, connect=5), limits=httpx.Limits(keepalive_expiry=90))
+        body = {k: v for k, v in kw.items() if k in ("model", "tools", "tool_choice", "temperature", "max_tokens", "reasoning_effort", "response_format")}
         body.update(stream=True, messages=[self._message(m) for m in kw["messages"]])
-        with self._http.stream("POST", _GEMINI_URL, headers={"Authorization": f"Bearer {self._key}"}, json=body) as r:
+        with self._http.stream("POST", _GEMINI_URL, headers={"Authorization": f"Bearer {self._key}"}, json=body,
+                               **({"timeout": httpx.Timeout(kw["timeout"], connect=3)} if kw.get("timeout") else {})) as r:
             if r.status_code != 200:
                 raise ProviderError(r.status_code, r.read().decode("utf-8", "replace")[:600])
             seen = 0
@@ -103,6 +120,22 @@ def candidates(client, model: str) -> list:
     with _lock:
         ready = [p for p in unique if _resting.get(p[1], 0) <= time.time()]
     return ready or unique
+
+
+def quietly(**kw):
+    """A completion for work behind the scenes (facts, notes, the knowledge graph). Every model has a hundred requests a day or so; these
+    used up the ones he answers with, one for each thing said, and by evening he couldn't reply. So: the backups first, his own last."""
+    client, model = shared.get_brain()
+    pairs = candidates(client, model)
+    if isinstance(client, shared._BrainClient):
+        pairs = sorted(pairs, key=lambda p: (p[1] == model, "lite" not in p[1]))
+    for i, (c, name) in enumerate(pairs):
+        try:
+            return shared.without_retries(c).chat.completions.create(model=name, **kw)
+        except Exception as e:
+            rest(name, e)
+            if i == len(pairs) - 1:
+                raise
 
 
 def rest(model: str, error: Exception):

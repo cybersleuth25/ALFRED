@@ -2,6 +2,7 @@ import { forwardRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowUpRight, Bug, ClockCounterClockwise, Monitor, MoonStars, Record, WifiSlash } from '@phosphor-icons/react';
 import ButlerMascot from '../components/ButlerMascot';
+import { moodFor } from '../mascot/butlerBot';
 import { PERSONAS, personaLabel, type Alfred } from '../lib/useAlfred';
 import Core from './Core';
 import Composer from './Composer';
@@ -99,7 +100,7 @@ const Stage = forwardRef<HTMLInputElement, StageProps>(function Stage({ alfred: 
   const honorific = PERSONAS.find((p) => p.id === a.persona.name.toLowerCase())?.honorific ?? 'sir';
   const isAlfred = a.persona.name.toLowerCase() === 'alfred';
   const label = !a.connected ? 'Offline' : a.halted ? 'Muted' : a.paused ? 'Paused' : STATE_LABEL[a.orbState];
-  const mood = a.approval ? 'approval' : a.orbState === 'listening' ? 'listening' : a.orbState === 'processing' ? 'thinking' : a.orbState === 'speaking' ? 'talking' : 'idle';
+  const mood = moodFor({ approval: !!a.approval, halted: a.halted, orb: a.orbState, notes: a.meeting.active, focus: a.focus?.active && a.focus.phase === 'focus', music: !!a.nowPlaying });
 
   // The one line on screen: what he is saying now, else the last thing said, else a greeting
   const last = a.transcript[a.transcript.length - 1];
@@ -197,7 +198,7 @@ const Stage = forwardRef<HTMLInputElement, StageProps>(function Stage({ alfred: 
               </div>
               {isAlfred && showButler && (
                 <div className="absolute -bottom-6 -right-8">
-                  <ButlerMascot mood={mood} size={88} accent={a.persona.color} interactive />
+                  <ButlerMascot mood={mood} width={128} height={150} accent={a.persona.color} interactive />
                 </div>
               )}
             </motion.div>

@@ -205,6 +205,34 @@ def _save_annotated_frame(frame, items: list, target: str) -> str:
         return ""
 
 
+def look_through_camera(question: str = "") -> str:
+    """Look through the laptop's camera, once, and answer a question about what it shows: "what is this?", "what am I holding?", "how do I look?". Only when the user asks for it.
+
+    question: what they want to know, in their own words
+    """
+    import security_engine
+    import screen_copilot
+    import persona_engine
+    frame = security_engine.get_latest_frame()
+    if frame is None:
+        frame = _grab_webcam_frame()
+    if frame is None:
+        return "Error: the camera isn't available. It may be covered, off, or in use by another app."
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not ok:
+        return "Error: the picture from the camera couldn't be read."
+    persona = persona_engine.get_active_persona()
+    try:
+        return screen_copilot._call_gemini_vision(
+            jpeg.tobytes(), f"They ask: \"{question or 'What do you see?'}\"",
+            f"You are {persona.display_name}, looking through the laptop's camera at the person you serve, whom you call '{persona.honorific}'. "
+            "Answer aloud in one or two short plain sentences. If they ask what something is, it is what they hold up or show, not themselves or the room. "
+            "Say only what is clearly visible. If it is too dark, blurred, or nothing is being shown, say so and ask them to hold it closer.")
+    except Exception as e:
+        print(f"[Camera] {type(e).__name__}: {str(e)[:200]}")
+        return "Error: I couldn't make out the picture just now."
+
+
 def locate_object_in_camera(target: str) -> str:
     """
     Locates any object or person described in natural language from the current webcam frame.

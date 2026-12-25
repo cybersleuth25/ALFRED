@@ -10,6 +10,7 @@ Any module in Alfred can import this and send proactive alerts to the user's pho
 This module works independently of the Telegram bot polling loop.
 """
 
+import collections
 import os
 import re
 import html
@@ -259,12 +260,34 @@ def _throttle(key, severity: str):
         return True, suppressed
 
 
+_MAX_PER_HOUR = int(os.getenv("TELEGRAM_MAX_PER_HOUR", "10"))
+_hour = collections.deque()     # when each ordinary message of the last hour was sent
+_held_back = 0
+
+
+def _within_hourly_limit() -> tuple:
+    """(allowed, held back since the last one). However many things go wrong at once, the phone stays usable."""
+    global _held_back
+    import time
+    now = time.monotonic()
+    with _cooldown_lock:
+        while _hour and now - _hour[0] > 3600:
+            _hour.popleft()
+        if len(_hour) >= _MAX_PER_HOUR:
+            _held_back += 1
+            return False, 0
+        _hour.append(now)
+        held, _held_back = _held_back, 0
+        return True, held
+
+
 def notify(title: str, body: str = "", *, severity: str = "info", category: str = "Alfred",
            fields: dict | None = None, photo: str | None = None, dedupe: bool = True) -> bool:
     """Preferred API: send a structured card (optionally with a photo). Thread-safe.
 
     Repeats of the same (category, title) inside a short cooldown are dropped, and the next
-    card that gets through says how many were suppressed. Pass dedupe=False to bypass."""
+    card that gets through says how many were suppressed. Pass dedupe=False to bypass.
+    At most TELEGRAM_MAX_PER_HOUR (10) an hour; critical alerts and dedupe=False (reminders) always go."""
     if dedupe:
         # distinct incidents (different Incident id) are never merged, so a second USB/intruder event isn't lost
         allow, suppressed = _throttle((category, title, (fields or {}).get("Incident")), severity)
@@ -273,6 +296,13 @@ def notify(title: str, body: str = "", *, severity: str = "info", category: str 
             return False
         if suppressed:
             fields = {**(fields or {}), "Suppressed": f"{suppressed} similar alert(s)"}
+        if severity != "critical":
+            allow, held = _within_hourly_limit()
+            if not allow:
+                print(f"[Telegram Notifier] Hourly limit reached; kept back: {title}")
+                return False
+            if held:
+                fields = {**(fields or {}), "Not sent": f"{held} other message(s), over the hourly limit"}
     msg = format_message(title, body, severity=severity, category=category, fields=fields)
     if photo and os.path.exists(photo):
         return bool(_run_async(_send_photo_async(photo, msg[:1024])))  # caption cap

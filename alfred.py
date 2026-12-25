@@ -7,8 +7,10 @@ import cron_engine
 import security_engine
 import vision_engine
 import study_mentor
-import briefing_engine
+import greeting_engine
 import persona_engine
+import care_engine
+import plans_engine
 import context_engine
 import routine_engine
 import tripwire_engine
@@ -24,17 +26,11 @@ import struct
 import sys
 import directed_speech_engine
 import latency_trace
-from datetime import datetime
 
 voice_engine.add_playback_listener(latency_trace.on_playback)
 
 # How long Alfred stays in conversation (no wake word needed) after the last exchange
-CONVERSATION_WINDOW = float(__import__("os").getenv("ALFRED_CONVERSATION_WINDOW", "20"))
-
-
-# What he says on being called (after the first briefing of the day): "short" is a one-word
-# acknowledgement so you can speak almost at once; "full" is the old chatty greeting.
-WAKE_GREETING = __import__("os").getenv("ALFRED_WAKE_GREETING", "short").strip().lower()
+CONVERSATION_WINDOW = float(__import__("os").getenv("ALFRED_CONVERSATION_WINDOW", "30"))
 
 
 def _conversation_over(deadline: float) -> bool:
@@ -46,67 +42,6 @@ def _conversation_over(deadline: float) -> bool:
     if voice_engine.is_speaking():
         return False
     return time.time() > max(deadline, voice_engine.get_last_spoken_time() + CONVERSATION_WINDOW)
-
-
-def _get_dynamic_greeting(user_name):
-    hour = datetime.now().hour
-    persona = persona_engine.get_active_persona()
-    title = random.choice([persona.get_title(user_name), persona.honorific, user_name])
-    
-    if 1 <= hour < 5:
-        return random.choice([
-            f"Hey, you're still up? Couldn't sleep, {title}? I'm right here.",
-            f"The quiet hours, huh? Just us and the glow of the screen, {title}. What's on your mind?",
-            f"Late night vibes, {title}. Whatever you need, I've got you.",
-            f"Most of the world's asleep right now, but hey, we don't follow rules. What's up?",
-            f"Can't sleep either, {title}? Well, good thing I never do. How can I help?",
-            f"Ah, another late night adventure. I'm here for it, {title}. What do you need?",
-        ])
-    elif 5 <= hour < 8:
-        return random.choice([
-            f"Oh wow, you're up early! Good on you, {title}. What are we doing today?",
-            f"Rise and shine, {title}! The world's barely awake but look at you go.",
-            f"Early start today, huh? I like the energy, {title}. What's the plan?",
-            f"Morning, {title}! You beat the sunrise. I'm impressed. What do you need?",
-            f"Hey, good morning! Coffee first, or do we jump straight into it, {title}?",
-            f"The early hours are the best, {title}. Quiet, focused, just us. What's up?",
-        ])
-    elif 8 <= hour < 12:
-        return random.choice([
-            f"Good morning, {title}! Great to have you here. What are we working on?",
-            f"Hey, morning! I've been waiting for you, {title}. Let's make today count.",
-            f"Morning, {title}! Hope you're feeling good. What can I help with?",
-            f"Good morning! Fresh day, fresh start, {title}. What do you need?",
-            f"Hey there, {title}! Ready whenever you are. What's first today?",
-            f"Morning, {title}! I've got everything ready on my end. Just say the word.",
-        ])
-    elif 12 <= hour < 17:
-        return random.choice([
-            f"Hey, {title}! Afternoon check-in. What are we up to?",
-            f"Good afternoon, {title}! How's the day treating you so far?",
-            f"Hey! Middle of the day energy, {title}. What do you need?",
-            f"Afternoon, {title}! Need a hand with anything? I'm all yours.",
-            f"Hey there! Half the day done already, {title}. Let's make the rest count.",
-            f"Good afternoon, {title}! I'm here and ready. What's on your mind?",
-        ])
-    elif 17 <= hour < 22:
-        return random.choice([
-            f"Hey, {title}! Good evening. How was your day?",
-            f"Evening, {title}! Winding down or gearing up? Either way, I'm here.",
-            f"Hey there, {title}! The evening hours are all ours. What do you need?",
-            f"Good evening, {title}! Nice to see you. What can I help with?",
-            f"Hey! Evening vibes, {title}. Let me know what you need.",
-            f"Evening, {title}! I hope today was good to you. What's up?",
-        ])
-    else:
-        return random.choice([
-            f"Hey, {title}! Still going strong, huh? I admire the dedication.",
-            f"Night owl mode activated, {title}. I'm right here with you.",
-            f"Hey, it's getting late, {title}. But I'm not judging. What do you need?",
-            f"Late night, {title}? No worries, I don't sleep anyway. What's on your mind?",
-            f"Still at it, {title}? You're something else. How can I help?",
-            f"The night is ours, {title}. Whatever you need, just say the word.",
-        ])
 
 
 def main_loop():
@@ -137,18 +72,16 @@ def main_loop():
     if hasattr(llm_engine, 'prewarm_model'):
         threading.Thread(target=llm_engine.prewarm_model, daemon=True).start()
     # Common filler lines ("One moment, sir.") play instantly instead of waiting on Kokoro
-    # ...and the first-wake briefing (text and audio) is built now rather than after "Alfred"
     def _warm_speech():
         voice_engine.warm_phrase_cache(persona_name=persona_engine.get_active_persona().name)
-        briefing_engine.prefetch_startup_briefing(USER_NAME)
     threading.Thread(target=_warm_speech, daemon=True, name="SpeechWarmup").start()
+    greeting_engine.start()
 
     # System online indicator (silent boot — speech only triggers when woken up)
     shared.push_state("idle")
     shared.push_log("All systems online. Standing by for wake word.", "System")
 
     is_active_mode = False
-    _has_given_briefing = False  # Only deliver full briefing on first wake
     attentive_deadline = 0.0     # Dynamic conversational follow-up window
     _empty_cmd_streak = 0        # Count consecutive empty/unheard commands
 
@@ -156,73 +89,86 @@ def main_loop():
         try:
             # ── HALTED CHECK: Stop toggle engaged from the UI ──
             if getattr(shared, 'alfred_halted', False):
-                shared.push_state("idle")
-                time.sleep(0.3)
+                is_active_mode = False
+                shared.alfred_awake = False
+                stt_engine.close_ear()
+                if stt_engine.called_while_muted():
+                    shared.set_muted(False)
+                    shared.wake_command = ""
+                    shared.force_wake = True        # and answer to it
                 continue
 
             # If he's awake, UX state should reflect he is constantly listening
             shared.push_state("idle" if not is_active_mode else "listening")
             
+            one_breath = ""     # "Alfred, what's the weather?": the part after his name
             # 1. Background listening (Only run if he's currently asleep)
             if not is_active_mode:
                 shared.alfred_awake = False
+                persona_engine.go_home()
+                stt_engine.close_ear()
                 wake_detected = stt_engine.listen_for_wake_word()
                 if not wake_detected:
                     continue
                 
                 # He woke up! Check if specific persona was called
-                last_wake = getattr(shared, 'last_wake_phrase', '').lower()
+                question = plans_engine.take_question()     # he woke himself, to ask something
+                last_wake = "" if question else getattr(shared, 'last_wake_phrase', '').lower()
                 if any(w in last_wake for w in ['friday', 'fry day', 'fri day']):
-                    persona_engine.switch_persona('friday')
+                    persona_engine.switch_persona('friday', for_now=True)
                 elif any(w in last_wake for w in ['jarvis', 'tarvis']):
-                    persona_engine.switch_persona('jarvis')
+                    persona_engine.switch_persona('jarvis', for_now=True)
                 elif any(w in last_wake for w in ['alfred', 'alford', 'elfred', 'alfie']):
-                    persona_engine.switch_persona('alfred')
+                    persona_engine.switch_persona('alfred', for_now=True)
 
                 persona = persona_engine.get_active_persona()
                 is_active_mode = True
                 shared.alfred_awake = True
+                # After his own question only an answer counts, not just anything that is said in the room
+                shared.awaiting_first_command = not question
+                one_breath, shared.wake_command = shared.wake_command, ""
                 attentive_deadline = time.time() + CONVERSATION_WINDOW  # window to issue the first command
-                shared.push_state("speaking")
+                shared.push_state("listening" if one_breath else "speaking")
                 
-                # First wake: deliver full real intelligence briefing
-                # Subsequent wakes: short greeting
-                if not _has_given_briefing:
-                    try:
-                        briefing = briefing_engine.startup_briefing(USER_NAME)
-                        shared.push_log(briefing, persona.display_name)
-                        shared.push_caption(briefing)
-                        voice_engine.speak(briefing)
-                        shared.push_caption("")
-                        _has_given_briefing = True
-                    except Exception as e:
-                        print(f"[Briefing Error] {e}")
-                        greeting = _get_dynamic_greeting(USER_NAME)
-                        shared.push_log(greeting, persona.display_name)
-                        voice_engine.speak(greeting)
-                        _has_given_briefing = True
+                # Asked something straight away: answer that
+                shared.dial_ahead()
+                go_on = not question and not one_breath and stt_engine.still_talking()       # no "Sir?" over your words
+                if not question and not one_breath and not go_on and greeting_engine.gone_a_while():
+                    question = plans_engine.question(persona.honorific, called=True)
+                asking_after = "" if one_breath or go_on else question["line"] if question else care_engine.ask_after()
+                if one_breath:
+                    print(f"[Wake] Asked in one breath: '{one_breath}'")
+                    greeting_engine.seen()
+                elif go_on:
+                    print("[Wake] You were already talking: listening.")
+                    greeting_engine.seen()
+                elif asking_after:
+                    # "How is the headache now, sir?", "How did the DBMS test go?"
+                    greeting_engine.seen()
+                    if question:
+                        plans_engine.asked(question)
+                    llm_engine.note_spoken(asking_after)
+                    shared.push_log(asking_after, persona.display_name)
+                    voice_engine.speak(asking_after)
                 else:
-                    # Inject context summary if user was away
-                    ctx_summary = context_engine.get_context_summary()
-                    if ctx_summary or WAKE_GREETING == "full":
-                        greeting = _get_dynamic_greeting(USER_NAME)
-                        if ctx_summary:
-                            greeting += f" {ctx_summary}"
-                    else:
-                        # "Sir?" - pre-rendered, so he is listening about a second after his name
-                        greeting = voice_engine.wake_ack(persona.name)
+                    # "Sir?", or after a few hours something better: written and rendered while he waited
+                    greeting = greeting_engine.greet(properly="wake up" in last_wake)
+                    if len(greeting.split()) > 4:
+                        llm_engine.note_spoken(greeting)
                     shared.push_log(greeting, persona.display_name)
+                    shared.push_caption(greeting)
                     voice_engine.speak(greeting)
-            
+                    shared.push_caption("")
+
             # 2. Command listening phase: Capture the actual command
             shared.push_state("listening")
             
             # Check if user already uttered a command during speech playback (Full-Duplex Barge-In)
             import barge_in_engine
-            user_input = ""
-            if barge_in_engine.was_interrupted():
+            user_input = one_breath
+            if not one_breath and barge_in_engine.was_interrupted():
                 # Waits until you've finished the sentence you interrupted with, then gives all of it
-                interrupted_phrase = barge_in_engine.get_last_interruption_phrase()
+                interrupted_phrase = barge_in_engine.take_interruption()
                 command = barge_in_engine.command_from_interruption(interrupted_phrase)
                 if command and not voice_engine.is_self_echo(command):
                     user_input = command
@@ -234,6 +180,10 @@ def main_loop():
             if not user_input:
                 user_input = stt_engine.listen_for_command()
                 latency_trace.mark("stt_done")
+
+            if shared.alfred_halted:        # the button, while he was listening: whatever that was, he didn't hear it
+                shared.push_caption("")
+                continue
 
             if not user_input.strip():
                 # If conversational window has expired with no command, silently enter standby
@@ -260,6 +210,9 @@ def main_loop():
                     shared.push_state("idle")
                 continue
 
+            # His name, or the first thing after it: never to be shrugged off as background talk
+            shared.said_to_him = bool(one_breath) or reason in ("just_called", "explicit_assistant_name")
+            shared.awaiting_first_command = False
             # Speech is confirmed directed to assistant: Refresh conversational window
             attentive_deadline = time.time() + CONVERSATION_WINDOW
 
@@ -271,7 +224,7 @@ def main_loop():
             if addressed_target:
                 current_p = persona_engine.get_active_persona()
                 if addressed_target != current_p.name:
-                    persona_engine.switch_persona(addressed_target)
+                    persona_engine.switch_persona(addressed_target, for_now=True)
                 if not remaining_cmd.strip():
                     p = persona_engine.get_active_persona()
                     shared.push_state("speaking")
@@ -502,8 +455,18 @@ def main_loop():
                 debrief_engine.generate_executive_debrief(speak=True)
                 continue
 
+            quiet = commands.asks_for_quiet(user_input)
+            if quiet:
+                line = commands.MUTED.format(sir=persona_engine.get_active_persona().honorific)
+                shared.push_log(line, persona_engine.get_active_persona().display_name)
+                shared.push_state("speaking")
+                shared.push_caption(line)
+                voice_engine.speak(line)
+                shared.set_muted(True)
+                continue
+
             # Dismissal logic
-            if any(phrase in ui_lower for phrase in commands.STANDBY_PHRASES):
+            if commands.is_whole(user_input, commands.STANDBY_PHRASES):
                 # If Focus Mode is active, deactivate it too
                 if study_mentor.is_active():
                     study_mentor.deactivate()
@@ -533,7 +496,7 @@ def main_loop():
                 shared.push_caption("")
                 continue
 
-            if any(phrase in ui_lower for phrase in commands.EXIT_PHRASES):
+            if commands.is_whole(user_input, commands.EXIT_PHRASES):
                 # The user wants to exit completely
                 shared.push_log("Shutting down the application.", "System")
                 shared.push_state("speaking")
@@ -547,6 +510,11 @@ def main_loop():
                     f"Until we meet again, Master {USER_NAME}. Goodnight.",
                 ]
                 voice_engine.speak(random.choice(_shutdown_lines))
+                # In the app, close the app: only leaving this loop left him on screen but deaf
+                from tools import pc_tools
+                if pc_tools.close_him():
+                    is_active_mode = shared.alfred_awake = False
+                    continue            # it asks first if work is still running, so he may be staying
                 sys.exit(0)
 
             # 3. Get the response from Llama (The Brain)
@@ -612,7 +580,7 @@ def main_loop():
                 shared.push_caption("")
                 shared.push_state("listening")
                 _interrupted_text[0] = barge_in_engine.command_from_interruption(
-                    barge_in_engine.get_last_interruption_phrase())
+                    barge_in_engine.take_interruption())
             llm_thread.join()
             
             # Finalize log with active persona name
@@ -636,6 +604,7 @@ def main_loop():
                         captured = ""
                 if _interrupted_text[0] and captured:
                     print(f"[System] Assistant interrupted. Captured command: '{captured}'")
+                    shared.said_to_him = True       # cut in on him, so it was meant for him
                     shared.push_log(captured, "User")
                     shared.push_caption(captured)
                     

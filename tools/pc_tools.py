@@ -313,6 +313,31 @@ def _focus(hwnd) -> bool:
     return _user32.GetForegroundWindow() == hwnd
 
 
+def bring_him_forward() -> bool:
+    """His own window, in front of whatever is there. False when it isn't open (or is hidden in the tray)."""
+    for w in list_windows():
+        if w.title.strip().lower() in ("jarvis", "alfred", "friday"):
+            return _focus(w.hwnd)
+    return False
+
+
+def close_him() -> bool:
+    """Close his own window, which turns everything off. False when he isn't running as an app."""
+    _user32.FindWindowW.restype = wintypes.HWND
+    hwnd = _user32.FindWindowW(None, "JARVIS")
+    if not hwnd:
+        return False
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    try:
+        import psutil
+        if not any("jarvis_app.py" in part for part in psutil.Process(pid.value).cmdline()):
+            return False
+    except Exception:
+        return False
+    return bool(_user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0))
+
+
 def _place(hwnd, side: str):
     """Fill the left or right half of the window's screen, allowing for Windows' invisible borders."""
     class MONITORINFO(ctypes.Structure):

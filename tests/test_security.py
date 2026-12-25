@@ -332,3 +332,74 @@ def test_facts_api_lists_deletes_and_restores(client, web_app):
     assert client.post("/api/facts", json=fact, headers=auth).status_code == 200
     assert memory_engine.get_user_facts()[0]["quote"] == "I have a cat"
     assert client.post("/api/facts", json={"fact": " "}, headers=auth).status_code == 400
+
+
+# ── The notch ──
+
+@pytest.fixture
+def notch(web_app, monkeypatch, tmp_path):
+    state = types.SimpleNamespace(opened=0, closed=0)
+    monkeypatch.setattr(web_app, "_NOTCH_CHOICE", str(tmp_path / "notch.json"))
+    monkeypatch.setattr(web_app, "_open_notch", lambda: setattr(state, "opened", state.opened + 1) or True)
+    monkeypatch.setattr(web_app, "_close_notch", lambda: setattr(state, "closed", state.closed + 1))
+    state.auth = {"X-Alfred-Token": web_app.SESSION_TOKEN}
+    return state
+
+
+def test_the_notch_comes_out_by_itself_until_it_is_put_away(client, web_app, notch):
+    assert web_app._notch_wanted()                      # nobody has chosen yet
+    assert client.post("/api/island/close", headers=notch.auth).json()["status"] == "closed"
+    assert notch.closed == 1 and not web_app._notch_wanted()
+    assert client.post("/api/island/launch", headers=notch.auth).json()["status"] == "launched"
+    assert notch.opened == 1 and web_app._notch_wanted()
+    (open(web_app._NOTCH_CHOICE, "w")).write("not json")
+    assert web_app._notch_wanted()
+
+
+def test_only_the_page_itself_can_move_the_notch_or_open_a_sign_in(client, notch, monkeypatch):
+    from tools import calendar_tools
+    monkeypatch.setattr(calendar_tools, "sign_in", lambda: "I've opened Google's page.")
+    for path in ("/api/island/close", "/api/island/launch", "/api/calendar/sign-in", "/api/spotify/control"):
+        assert client.post(path).status_code == 403
+    assert notch.closed == notch.opened == 0
+    assert "opened" in client.post("/api/calendar/sign-in", headers=notch.auth).json()["said"]
+
+
+def test_the_music_buttons(client, notch, monkeypatch):
+    from tools import core_tools
+    done = []
+    monkeypatch.setattr(core_tools, "spotify_pause", lambda: done.append("pause") or "Paused.")
+    monkeypatch.setattr(core_tools, "spotify_skip", lambda: "Could not skip: no active device")
+    assert client.post("/api/spotify/control", json={"action": "pause"}, headers=notch.auth).json()["ok"] is True and done == ["pause"]
+    assert client.post("/api/spotify/control", json={"action": "next"}, headers=notch.auth).json()["ok"] is False
+    assert client.post("/api/spotify/control", json={"action": "format c:"}, headers=notch.auth).status_code == 400
+
+
+def test_the_notch_hears_of_the_coding_job_without_its_code(client, monkeypatch):
+    from tools import coding_jobs
+    job = {"name": "Intazaam", "state": "running", "started": 1.0, "ended": None, "task": "secret plan", "copy": "C:/x", "log": "def f(): pass"}
+    monkeypatch.setattr(coding_jobs, "running", lambda: [job])
+    assert client.get("/api/coding/now").json()["job"] == {"name": "Intazaam", "state": "running", "started": 1.0, "ended": None}
+    monkeypatch.setattr(coding_jobs, "running", lambda: [])
+    monkeypatch.setattr(coding_jobs, "_fresh", lambda: {**job, "state": "done", "ended": 5.0})
+    assert client.get("/api/coding/now").json()["job"] is None      # finished long ago
+
+
+@pytest.mark.parametrize("window, box, hides", [("Chrome_WidgetWin_1", (0, 0, 1920, 1080), True), ("Chrome_WidgetWin_1", (-8, -8, 1928, 1040), False),
+                                                ("Progman", (0, 0, 1920, 1080), False)])
+def test_the_notch_steps_aside_for_a_film(monkeypatch, window, box, hides):
+    import desktop_island
+
+    class User32:
+        def GetForegroundWindow(self):
+            return 1
+
+        def GetClassNameW(self, _h, name, _n):
+            name.value = window
+
+        def GetWindowRect(self, _h, rect):
+            r = rect._obj
+            r.left, r.top, r.right, r.bottom = box
+    monkeypatch.setattr(desktop_island, "user32", User32())
+    api = next(v for v in vars(desktop_island).values() if isinstance(v, type) and hasattr(v, "_full_screen"))
+    assert api._full_screen(types.SimpleNamespace(_mon_rect=box, _mon_box=(0, 0, 1920, 1080))) is hides

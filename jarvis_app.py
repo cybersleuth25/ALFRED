@@ -358,6 +358,8 @@ def _claim() -> bool:
         if _kernel32.WaitForSingleObject(mutex, 250) in (0, 0x80):      # ours, or its owner crashed
             return True
         hwnd = _open_window()
+        if hwnd and "--minimised" in sys.argv:
+            return False                        # Windows starting him, and he is already here: leave the window alone
         if hwnd:
             if _user32.IsIconic(wintypes.HWND(hwnd)):
                 _user32.ShowWindow(wintypes.HWND(hwnd), 9)

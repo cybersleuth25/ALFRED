@@ -110,10 +110,9 @@ def learn(text: str) -> list:
 
 
 def _ask_model(text: str, known: list) -> list:
-    client, model = shared.get_brain()
+    import brain_pool
     listing = "\n".join(f"{k['id']}. {k['fact']}" for k in known[-40:]) or "(nothing yet)"
-    res = client.chat.completions.create(
-        model=model,
+    res = brain_pool.quietly(
         messages=[
             {"role": "system", "content": _PROMPT.format(
                 today=date.today().strftime("%A %d %B %Y"), days=_coming_days(), known=listing)},

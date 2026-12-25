@@ -3,12 +3,14 @@ Tripwire Engine for Alfred (Feature 5: Anomaly Detection & Digital Tripwire).
 =============================================================================
 Provides active cyber-defense and physical sentinel capabilities:
 1. USB / Removable Drive Insertion Monitoring
-2. Rogue / Suspicious Process Anomaly Detection (Miners, Obfuscated Scripts, CPU Spikes)
+2. Rogue Process Detection (miners, scripts that download and run code or hide themselves)
 3. After-Hours Sentry (1 AM - 6 AM Unauthorized Physical Access Detection)
 4. Automated Evidence Capture (Webcam Snapshots) & Telegram Photo Dispatch
 """
 
+import base64
 import os
+import re
 import time
 import threading
 import datetime
@@ -29,13 +31,6 @@ os.makedirs(INCIDENTS_DIR, exist_ok=True)
 WORKSPACE_INCIDENTS_DIR = os.path.join(os.path.dirname(__file__), "Alfred_Workspace", "incidents")
 os.makedirs(WORKSPACE_INCIDENTS_DIR, exist_ok=True)
 
-# Whitelist for legitimate high-CPU processes
-_SAFE_PROCESS_NAMES = frozenset([
-    "python.exe", "pythonw.exe", "code.exe", "chrome.exe", "msedge.exe", "brave.exe",
-    "firefox.exe", "ollama.exe", "ollama_llama_server.exe", "explorer.exe",
-    "taskmgr.exe", "system idle process", "system", "vmmem", "dwm.exe"
-])
-
 # Known cryptominer or malicious signatures
 _SUSPICIOUS_NAMES = frozenset([
     "xmrig.exe", "ethminer.exe", "minergate.exe", "ccminer.exe", "cpuminer.exe",
@@ -44,8 +39,9 @@ _SUSPICIOUS_NAMES = frozenset([
 
 _tripwire_running = False
 _known_drives = set()
-_alerted_pids = set()
+_checked = set()                # (pid, start time) of programs already looked at
 _last_after_hours_alert = 0
+OWNER_SEEN_WITHIN = 600.0       # seconds since the camera last recognised the owner
 _lock = threading.Lock()
 
 
@@ -146,12 +142,7 @@ def _usb_monitor_loop():
                 except Exception as e:
                     print(f"[Tripwire Engine] Incident logging error: {e}")
 
-                # 3. Push system notification and speech
-                try:
-                    shared.push_notification(f"USB Device Detected: {drive_str}", "Security")
-                except Exception as e:
-                    print(f"[Tripwire Engine] Push notification error: {e}")
-
+                # 3. Say it (the phone gets one message, with the photo, below)
                 try:
                     shared.safe_speak(f"Security alert: New USB storage device {drive_str} has been connected to the system.")
                 except Exception as e:
@@ -183,89 +174,93 @@ def _usb_monitor_loop():
 # SUB-MONITOR 2: PROCESS ANOMALY SCANNER
 # ==========================================
 
-def _is_suspicious_cmdline(cmdline_list: list) -> bool:
-    """Checks if a command line string indicates obfuscated or hidden execution."""
-    if not cmdline_list:
-        return False
-    full_cmd = " ".join(cmdline_list).lower()
-    suspicious_flags = [
-        "-enc ", "-encodedcommand ", "-w hidden", "-windowstyle hidden",
-        "-nop -w hidden", "downloadstring", "iex(new-object", "iex (new-object",
-        "bypass -c", "-exec bypass"
-    ]
-    return any(flag in full_cmd for flag in suspicious_flags)
+_SHELLS = frozenset(["powershell.exe", "pwsh.exe", "cmd.exe", "mshta.exe", "wscript.exe", "cscript.exe", "rundll32.exe"])
+_RE_ENCODED = re.compile(r"\s-e(?:c|n[a-z]*)?\s+([a-z0-9+/=]{16,})", re.IGNORECASE)
+_RE_HIDDEN = re.compile(r"-w(?:indowstyle)?\s+hidden", re.IGNORECASE)
+_RE_FETCHES = re.compile(r"downloadstring|downloaddata|net\.webclient|invoke-webrequest|invoke-restmethod|\b(?:iwr|irm|curl)\b|https?://", re.IGNORECASE)
+_RE_RUNS_TEXT = re.compile(r"\biex\b|invoke-expression|frombase64string|\[reflection\.assembly\]", re.IGNORECASE)
+
+
+def _decoded(command: str) -> str:
+    """What an -EncodedCommand really says, or ""."""
+    match = _RE_ENCODED.search(command)
+    if not match:
+        return ""
+    try:
+        text = match.group(1)
+        return base64.b64decode(text + "=" * (-len(text) % 4)).decode("utf-16-le", errors="ignore")
+    except Exception:
+        return ""
+
+
+def judge_process(name: str, cmdline: list) -> tuple:
+    """
+    ("alert", why): worth your phone. ("note", why): unusual, kept in the incident list on the PC.
+    (None, ""): ordinary.
+
+    "Uses a lot of CPU" and "was started with -ExecutionPolicy Bypass" describe Windows Defender, Discord and
+    every developer tool: 550 of the first 603 incidents were those. What malware does is fetch code from the
+    internet and run it unseen, or hide its window *and* its command, or mine; that is what alerts now. An
+    encoded command is opened and read rather than suspected for being encoded.
+    """
+    name = (name or "").lower()
+    command = " ".join(cmdline or [])
+    if name in _SUSPICIOUS_NAMES or "stratum+tcp://" in command.lower():
+        return "alert", f"Known cryptomining process detected: {name}"
+    if name in _SHELLS:
+        inside = _decoded(command)
+        everything = f"{command} {inside}"
+        if _RE_FETCHES.search(everything) and _RE_RUNS_TEXT.search(everything):
+            return "alert", f"A script downloads code and runs it: {(inside or command)[:150]}"
+        if _RE_HIDDEN.search(command) and _RE_ENCODED.search(command):
+            return "alert", f"A script hides both its window and its command: {(inside or command)[:150]}"
+        if _RE_HIDDEN.search(command):
+            return "note", f"Script running in a hidden window: {command[:150]}"
+    return None, ""
+
+
+_reported_at = {}               # (level, program) -> when, so one program isn't reported over and over
+_REPORT_AGAIN = {"alert": 3600.0, "note": 86400.0}
+
+
+def _report_process(level: str, name: str, pid: int, reason: str, exe: str):
+    """One line in the incident list and, for an alert, one message. No photo: a program has no face."""
+    now = time.time()
+    if now - _reported_at.get((level, name), 0) < _REPORT_AGAIN[level]:
+        return
+    _reported_at[(level, name)] = now
+    print(f"[Tripwire Engine] {'🚨 PROCESS ALERT' if level == 'alert' else 'Noted'} (PID {pid}): {reason}")
+    inc_id = memory_engine.log_security_incident(
+        incident_type="rogue_process", severity="critical" if level == "alert" else "low",
+        details=f"{reason} | PID: {pid} | Exe: {exe or 'Unknown'}", snapshot_path="")
+    if level == "alert" and _telegram_available:
+        try:
+            telegram_notifier.notify("Rogue Process Detected", reason, severity="critical", category="Security",
+                                     fields={"Process": name, "PID": pid, "Incident": f"#{inc_id}"})
+        except Exception as e:
+            print(f"[Tripwire Engine] Telegram alert failed: {e}")
 
 
 def _process_scanner_loop():
-    """Periodically scans for high CPU rogue processes and hidden scripts."""
-    global _alerted_pids
-
+    """Every 30 s, looks at the programs that weren't there before."""
     while _tripwire_running:
         try:
             time.sleep(30)
-            for proc in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'cmdline', 'exe']):
+            running = set()
+            for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'exe', 'create_time']):
                 try:
-                    pinfo = proc.info
-                    pid = pinfo['pid']
-                    name = (pinfo['name'] or '').lower()
-                    cmdline = pinfo.get('cmdline') or []
-
-                    if pid in _alerted_pids or pid <= 4:
+                    info = proc.info
+                    key = (info['pid'], info.get('create_time'))
+                    running.add(key)
+                    if key in _checked or info['pid'] <= 4:
                         continue
-
-                    is_rogue = False
-                    severity = "medium"
-                    reason = ""
-
-                    # 1. Known miner signature
-                    if name in _SUSPICIOUS_NAMES:
-                        is_rogue = True
-                        severity = "critical"
-                        reason = f"Known cryptomining process detected: {name}"
-
-                    # 2. Obfuscated PowerShell / hidden execution
-                    elif _is_suspicious_cmdline(cmdline):
-                        is_rogue = True
-                        severity = "high"
-                        reason = f"Suspicious obfuscated command line: {' '.join(cmdline)[:150]}"
-
-                    # 3. High CPU anomaly from unrecognized executable
-                    elif name not in _SAFE_PROCESS_NAMES and pinfo.get('cpu_percent', 0) > 85.0:
-                        is_rogue = True
-                        severity = "high"
-                        reason = f"Unrecognized process consuming extreme CPU ({pinfo['cpu_percent']}%): {name}"
-
-                    if is_rogue:
-                        _alerted_pids.add(pid)
-                        print(f"[Tripwire Engine] 🚨 PROCESS ANOMALY (PID {pid}): {reason}")
-
-                        snapshot_path = capture_security_snapshot(reason="process_anomaly")
-                        details = f"{reason} | PID: {pid} | Exe: {pinfo.get('exe', 'Unknown')}"
-
-                        inc_id = memory_engine.log_security_incident(
-                            incident_type="rogue_process",
-                            severity=severity,
-                            details=details,
-                            snapshot_path=snapshot_path
-                        )
-
-                        shared.push_notification(f"Process Anomaly: {name} (PID {pid})", "Security")
-
-                        if _telegram_available:
-                            try:
-                                telegram_notifier.notify(
-                                    "Rogue Process Detected", reason,
-                                    severity="critical" if str(severity).lower() == "critical" else "warning",
-                                    category="Security",
-                                    fields={"Process": name, "PID": pid, "Severity": str(severity).upper(),
-                                            "Incident": f"#{inc_id}"},
-                                    photo=snapshot_path or None,
-                                )
-                            except Exception as e:
-                                print(f"[Tripwire Engine] Telegram alert failed: {e}")
-
+                    _checked.add(key)
+                    level, reason = judge_process(info['name'], info.get('cmdline') or [])
+                    if level:
+                        _report_process(level, (info['name'] or '').lower(), info['pid'], reason, info.get('exe'))
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
+            _checked.intersection_update(running)
 
         except Exception as e:
             print(f"[Tripwire Engine] Process scanner error: {e}")
@@ -301,8 +296,11 @@ def _after_hours_sentry_loop():
 
             # Check if there is active activity right now
             if shared.context_presence == "present" and shared.context_current_activity != "idle":
-                # Rate limit to once every 10 minutes
-                if time.time() - _last_after_hours_alert > 600:
+                # The camera knows him: working late is not a break-in
+                if time.time() - getattr(shared, "owner_seen_at", 0) < OWNER_SEEN_WITHIN:
+                    continue
+                # Rate limit to once an hour
+                if time.time() - _last_after_hours_alert > 3600:
                     _last_after_hours_alert = time.time()
                     print("[Tripwire Engine] 🚨 AFTER-HOURS DESKTOP ACTIVITY DETECTED!")
 

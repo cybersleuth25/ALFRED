@@ -3,6 +3,8 @@ from tools import system_tools
 from tools import file_tools
 from tools import pc_tools
 from tools import terminal_tools
+from tools import coding_jobs
+from tools import show_project
 from tools import ui_tools
 from tools import osint_tools
 from tools import browser_tools
@@ -293,7 +295,8 @@ def _play_spotify_playlist(query: str, app_token: str) -> str:
 
 def play_music(song_query: str) -> str:
     """
-    Searches Spotify via official API. If 'on youtube' is in query, or if Spotify fails,
+    Plays a song by name, or a kind of music: for a mood or genre pass just that ("romantic songs", "rock songs", "lofi"),
+    and songs of that kind are queued. If 'on youtube' is in query, or if Spotify fails,
     it falls back to scraping and launching YouTube fullscreen in the browser.
     """
     import base64
@@ -304,6 +307,12 @@ def play_music(song_query: str) -> str:
     kind, wanted = interpret_music_request(song_query)
     if kind == "generic":
         return play_music_by_mood()
+    from tools import music
+    mood = music.mood_of(song_query) or music.mood_of(wanted)
+    if mood and "youtube" not in song_query.lower():
+        played = music.play_mood(*mood)
+        if played:
+            return played
     song_query = wanted
 
     def _play_on_youtube(q: str):
@@ -361,6 +370,9 @@ def play_music(song_query: str) -> str:
         
         # A kind of music, not a title: play a playlist of it, not the one song that has it as its name
         if _is_kind_of_music(song_query):
+            played = "" if mood else music.play_mood("", what=song_query)       # "jazz music", "ghazal songs": he picks the songs
+            if played:
+                return played
             played = _play_spotify_playlist(song_query, access_token)
             if played:
                 return played
@@ -400,16 +412,16 @@ def play_music_by_mood() -> str:
     mood = shared.dominant_emotion.lower()
     
     mood_to_query = {
-        'happy': 'happy upbeat playlist',
-        'sad': 'sad melancholic songs',
-        'angry': 'heavy metal angry music',
-        'fear': 'calm relaxing ambient music',
-        'surprise': 'exciting pop music',
-        'disgust': 'chill lofi hip hop',
-        'neutral': 'lofi beats'
+        'happy': 'happy songs',
+        'sad': 'soft songs',
+        'angry': 'calm songs',
+        'fear': 'calm songs',
+        'surprise': 'happy songs',
+        'disgust': 'chill songs',
+        'neutral': 'chill songs'
     }
     
-    query = mood_to_query.get(mood, 'lofi beats')
+    query = mood_to_query.get(mood, 'chill songs')
     return play_music(query)
 
 
@@ -920,6 +932,16 @@ TOOL_REGISTRY = {
     "ui_type": ui_tools.ui_type,
     "clipboard": ui_tools.clipboard,
     "background_jobs": terminal_tools.background_jobs,
+    "start_coding_job": coding_jobs.start_coding_job,
+    "continue_coding_job": coding_jobs.continue_coding_job,
+    "coding_jobs": coding_jobs.coding_jobs,
+    "finish_coding_job": coding_jobs.finish_coding_job,
+    "show_coding_work": coding_jobs.show_work,
+    "project_news": coding_jobs.project_news,
+    "my_projects": coding_jobs.my_projects,
+    "show_when_done": coding_jobs.show_when_done,
+    "show_project": show_project.show_project,
+    "stop_showing": show_project.stop_showing,
     "toggle_system_volume": toggle_system_volume,
     
     # Phase 7: Media & Communication
@@ -985,6 +1007,7 @@ TOOL_REGISTRY = {
 
     # Phase 16: Open-Vocabulary Visual Grounding (YOLO-World)
     "locate_object_in_camera": vision_tools.locate_object_in_camera,
+    "look_through_camera": vision_tools.look_through_camera,
     "locate_object_on_screen": vision_tools.locate_object_on_screen,
 
     # Phase 17: OSINT Geo-Intelligence
@@ -1061,6 +1084,8 @@ CONFIRMATION_REQUIRED_TOOLS = {
     "run_terminal_command", "delete_file", "git_smart_commit", "clean_dev_workspace",
     "shutdown_pc", "learn_new_skill", "install_community_skill", "clear_all_memories",
     "delete_calendar_event", "send_whatsapp", "edit_file",
+    # Spends the user's Claude plan and runs code; the last one changes the project itself
+    "start_coding_job", "continue_coding_job", "finish_coding_job",
 }
 CONFIRM_WORDS = {"confirm", "yes confirm", "confirm it", "proceed", "yes proceed", "do it", "approved",
                  "yes do it", "go ahead", "yes go ahead", "go ahead and do it", "approve", "approve it", "allow it", "yes allow it"}
@@ -1116,12 +1141,12 @@ TAINT_GATED_TOOLS = {
     "open_item", "close_app", "manage_window", "ui_click", "ui_type", "clipboard", "create_file", "move_files", "make_folder",
     "move_file", "rename_file", "organize_workspace", "undo_file_change", "open_browser_tab",
     "create_routine", "run_routine", "toggle_wifi", "toggle_bluetooth", "create_calendar_event",
-    "sleep_pc", "lock_pc", "forget_fact",
+    "sleep_pc", "lock_pc", "forget_fact", "show_project", "show_when_done", "look_through_camera",
 }
 _KEYBOARD_TOOLS = {"keyboard_type", "keyboard_hotkey", "keyboard_press", "ui_type"}
 # Their results may hold other people's words, so the model sees them labelled as data. Whether they also
 # taint the turn depends on the file or page: see _reads_outside_content.
-LABELLED_AS_DATA = {"read_file", "search_in_files", "run_terminal_command", "background_jobs", "ui_inspect", "clipboard"}
+LABELLED_AS_DATA = {"read_file", "search_in_files", "run_terminal_command", "background_jobs", "coding_jobs", "ui_inspect", "clipboard"}
 _SHELL_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "wt.exe", "conhost.exe",
                     "openconsole.exe", "bash.exe", "wsl.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe"}
 _TAINT_TTL_SECONDS = 300
@@ -1293,6 +1318,9 @@ def _in_words(tool_name: str, kwargs: dict) -> str:
         "open_item": lambda k: f"open {leaf(k.get('target'))}", "launch_application": lambda k: f"open {leaf(k.get('app_name'))}",
         "delete_calendar_event": lambda k: f"delete {k.get('query')} from your calendar",
         "git_smart_commit": lambda k: "commit the changes" + (f" in {leaf(k['repo_path'])}" if k.get("repo_path") else ""),
+        "start_coding_job": lambda k: f"set Claude Code to work in {coding_jobs.project_name(k.get('project'))}: {str(k.get('task', ''))[:160].rstrip('.')}",
+        "continue_coding_job": lambda k: f"have Claude Code carry on{coding_jobs.where_in_words(k.get('job', 0))}: {str(k.get('message', ''))[:160].rstrip('.')}",
+        "finish_coding_job": lambda k: coding_jobs.finish_in_words(k.get("keep", True), k.get("job", 0)),
         "clean_dev_workspace": lambda k: "clear out the cache folders",
         "create_file": lambda k: f"create {leaf(k.get('filepath'))}", "move_files": lambda k: f"move files to {leaf(k.get('destination'))}",
     }.get(tool_name)

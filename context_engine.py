@@ -45,7 +45,10 @@ INTERVENTION_COOLDOWN = int(os.getenv("CONTEXT_INTERVENTION_COOLDOWN", "300"))
 STUCK_THRESHOLD = int(os.getenv("CONTEXT_STUCK_THRESHOLD", "600"))
 BREAK_THRESHOLD = int(os.getenv("CONTEXT_BREAK_THRESHOLD", "5400"))
 AWAY_THRESHOLD = int(os.getenv("CONTEXT_AWAY_THRESHOLD", "120"))
-RETURN_GREETING_THRESHOLD = 300  # 5 minutes away before welcome-back message
+RETURN_GREETING_THRESHOLD = int(os.getenv("CONTEXT_RETURN_GREETING", "1800"))  # half an hour away before a welcome back
+# How long each kind of remark stays unsaid after it was made. On 23 December he told an empty chair to take a
+# break every five minutes, from 09:33 to 13:41.
+REMARK_EVERY = {"break": BREAK_THRESHOLD, "stuck": 3600, "return": 3 * 3600}
 # "Away" needs both kinds of evidence to agree: nobody on camera for this long...
 FACE_GRACE_SECONDS = int(os.getenv("CONTEXT_FACE_GRACE", "60"))
 # ...and no key press or mouse movement for this long.
@@ -106,10 +109,8 @@ def get_stuck_message() -> str:
     except Exception:
         h = "sir"
     options = [
-        f"{h.capitalize()}, you have been on this same code for quite some time. Would you like me to inspect your screen and debug?",
-        f"{h.capitalize()}, I notice you've been working on the same screen for over 10 minutes. Say 'screen dekho' or 'look at my screen' if you need assistance.",
-        f"Pardon the observation, {h}, but you seem stuck on this error. Shall I analyze the traceback for you?",
-        f"{h.capitalize()}, whenever you are ready, say 'check my screen' and I will review the code or error with you."
+        f"That one is putting up a fight, {h}. Shall I take a look at the screen with you?",
+        f"You've been staring at the same page a good while, {h}. Two pairs of eyes, perhaps? Just say, look at my screen.",
     ]
     return random.choice(options)
 
@@ -123,9 +124,9 @@ def get_break_message() -> str:
     except Exception:
         h = "sir"
     options = [
-        f"{h.capitalize()}, you have been working continuously for over 90 minutes. I strongly recommend resting your eyes for five minutes.",
-        f"{h.capitalize()}, prolonged focus requires periodic rest. A brief walk or stretch will recharge your productivity.",
-        f"Pardon the interruption, {h}, but sustained focus for an hour and a half is draining. Please take a short break.",
+        f"You've been at it an hour and a half, {h}. Five minutes away would do you good. It will all still be here.",
+        f"Forgive me, {h}, but you've not stopped in ninety minutes. Stretch your legs, and have some water.",
+        f"A short rest, {h}? You'll think the better for it.",
     ]
     return random.choice(options)
 
@@ -150,9 +151,9 @@ def get_return_message(activity_desc: str, duration_min: int, away_min: int) -> 
     except Exception:
         h = "sir"
     options = [
-        f"Welcome back, {h}. You were working on {activity_desc} for {duration_min} minutes before stepping away.",
-        f"Good to see you back, {h}. You were away for {away_min} minutes. Your {activity_desc} session is standing by.",
-        f"{h.capitalize()}, you have returned. Shall we resume where you left off with {activity_desc}?"
+        f"Welcome back, {h}. I hope that did you some good.",
+        f"There you are, {h}. Everything all right?",
+        f"Good to have you back, {h}.",
     ]
     return random.choice(options)
 
@@ -200,6 +201,26 @@ def _can_intervene() -> bool:
         # Never interrupt a video call or meeting
         return False
     return True
+
+
+_last_remark = {}
+
+
+def _due(kind: str, now: float) -> bool:
+    """Has this kind of remark been left alone long enough? (and may he speak up at all)"""
+    return now - _last_remark.get(kind, float("-inf")) >= REMARK_EVERY[kind] and _can_intervene()
+
+
+def _remark(kind: str, message: str, now: float):
+    _last_remark[kind] = now
+    _safe_speak(message)
+    _mark_intervened()
+
+
+def is_user_working() -> bool:
+    """Someone is at the keyboard, rather than a window left open on a laptop nobody is using."""
+    idle = _input_idle_seconds()
+    return idle is None or idle < 300
 
 
 def _mark_intervened():
@@ -397,6 +418,12 @@ def _context_loop():
                 shared.context_current_activity = activity
                 shared.push_context_state()
 
+            # Five minutes without a key or a mouse move is a break taken: the count starts again
+            idle = _input_idle_seconds()
+            if idle is not None and idle >= 300:
+                _activity_start_time = now
+                shared.context_activity_since = now
+
             # Calculate dwell time (how long on current activity)
             activity_dwell = int(now - _activity_start_time)
             shared.context_dwell_seconds = activity_dwell
@@ -456,30 +483,27 @@ def _context_loop():
 
                     # Welcome back if they were away for >5 minutes
                     if away_duration > RETURN_GREETING_THRESHOLD:
-                        if _can_intervene():
+                        if _due("return", now):
                             away_min = max(1, int(away_duration / 60))
                             activity_desc = _last_activity if _last_activity != "idle" else "your previous task"
                             duration_min = max(1, int((_away_start_time - _activity_start_time) / 60)) if _activity_start_time > 0 else 0
                             msg = get_return_message(activity_desc, duration_min, away_min)
-                            _safe_speak(msg)
-                            _mark_intervened()
+                            _remark("return", msg, now)
 
             # ── 4. Proactive Interventions ──
 
             # 4a. Stuck Detection: Same screen for >STUCK_THRESHOLD while coding
             if (activity == "coding" and screen_stale_seconds > STUCK_THRESHOLD
-                    and _can_intervene()):
-                _safe_speak(get_stuck_message())
-                _mark_intervened()
+                    and is_user_working() and _due("stuck", now)):
+                _remark("stuck", get_stuck_message(), now)
                 # Reset the hash timer so we don't re-trigger immediately
                 _screen_hash_unchanged_since = now
 
             # 4b. Break Suggestion: Same activity for >BREAK_THRESHOLD
             if (activity_dwell > BREAK_THRESHOLD
                     and activity in ("coding", "studying", "browsing")
-                    and _can_intervene()):
-                _safe_speak(get_break_message())
-                _mark_intervened()
+                    and is_user_working() and _due("break", now)):
+                _remark("break", get_break_message(), now)
 
             # ── 5. Periodic DB Snapshot ──
             if now - _last_snapshot_time >= SNAPSHOT_INTERVAL:

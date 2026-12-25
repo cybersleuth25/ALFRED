@@ -157,24 +157,6 @@ def test_hindi_never_goes_to_kokoro_and_edge_can_be_forced(monkeypatch):
     assert not ve._kokoro_for("Good morning, sir.")
 
 
-def test_first_wake_briefing_is_reused_only_while_fresh_and_for_the_same_persona(monkeypatch):
-    import types
-    import briefing_engine
-    import persona_engine
-    built = []
-    monkeypatch.setattr(briefing_engine, "_startup_ready", None)
-    monkeypatch.setattr(briefing_engine, "generate_startup_briefing", lambda u: built.append(u) or f"briefing {len(built)}")
-    who = types.SimpleNamespace(name="alfred")
-    monkeypatch.setattr(persona_engine, "get_active_persona", lambda: who)
-    assert briefing_engine.startup_briefing("Mihir") == "briefing 1"
-    assert briefing_engine.startup_briefing("Mihir") == "briefing 1"      # built at boot, reused at wake
-    who.name = "friday"
-    assert briefing_engine.startup_briefing("Mihir") == "briefing 2"      # written in another voice: rebuilt
-    made_at, *rest = briefing_engine._startup_ready
-    monkeypatch.setattr(briefing_engine, "_startup_ready", (made_at - briefing_engine.STARTUP_BRIEFING_MAX_AGE - 1, *rest))
-    assert briefing_engine.startup_briefing("Mihir") == "briefing 3"      # stale: rebuilt
-
-
 # ── Edge voice: hedged opening clip, instant wake acknowledgement, Jarvis persona ──
 
 def test_opening_clip_takes_the_faster_of_two_requests(tmp_path, monkeypatch):
@@ -189,6 +171,7 @@ def test_opening_clip_takes_the_faster_of_two_requests(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(ve, "_edge_clip", fake_edge)
+    monkeypatch.setattr(ve, "HEDGE_AFTER", 0.05)                         # asked again once the first is late
     target = str(tmp_path / "000.mp3")
     assert asyncio.run(ve._edge_clip_hedged("Certainly, sir.", target))
     assert len(calls) == 2

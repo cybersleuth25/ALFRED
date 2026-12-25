@@ -419,6 +419,12 @@ def _cosine_similarity(vec_a: list, vec_b: list) -> float:
 _faiss_index = None
 _faiss_id_map = {} # Maps FAISS index integer to SQLite row ID
 
+try:
+    from orjson import loads as _parse_embedding        # five times faster, over every memory at each start
+except ImportError:
+    _parse_embedding = json.loads
+
+
 def _init_faiss():
     global _faiss_index, _faiss_id_map
     if not FAISS_AVAILABLE:
@@ -442,7 +448,7 @@ def _init_faiss():
     _faiss_id_map = {}
     for row in rows:
         try:
-            emb = json.loads(row["embedding"])
+            emb = _parse_embedding(row["embedding"])
             if len(emb) != d:
                 logger.warning(f"[Memory] Skipping memory ID {row['id']} due to dimension mismatch ({len(emb)} != {d})")
                 continue

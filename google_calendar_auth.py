@@ -12,24 +12,24 @@ This will:
 3. Save the permanent offline refresh token to `token.json`.
 4. Test the connection immediately by fetching your upcoming schedule.
 
-BEFORE RUNNING:
-1. Go to Google Cloud Console: https://console.cloud.google.com/
-2. Create a new project (or select an existing one).
-3. In "APIs & Services" -> "Library", enable "Google Calendar API".
-4. In "OAuth consent screen":
-   - Select User Type: External.
-   - Fill in App Name (e.g. "Alfred Assistant") and your email.
-   - Add your Gmail as a "Test User" under the Test Users tab.
-5. In "Credentials" -> "Create Credentials" -> "OAuth client ID":
-   - Application type: "Desktop app" (or "Web application" with http://127.0.0.1:8080/callback).
-   - Click Create and download the JSON.
-   - Rename it to `credentials.json` and save it in this project folder (`c:\\VS Code\\JARVIS\\credentials.json`).
-   - (Alternatively, set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your `.env` file).
+BEFORE RUNNING (Google's "Personal mode", for an app only you use):
+1. Open https://console.cloud.google.com/auth/overview/personal, signed in with the account whose
+   calendar this is. Only that account can sign in.
+2. Create a new project, choose "Desktop app", accept the terms, Continue, and "Download JSON".
+3. Rename it to `credentials.json` and save it in this project folder (`c:\\VS Code\\JARVIS\\credentials.json`).
+   (Alternatively, set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your `.env` file.)
+4. Enable "Google Calendar API" for that project (APIs & Services -> Library).
+Sign-ins made this way don't end after a week, and no home page or privacy policy is needed.
+
+An ordinary "External" project also works, but while it says "Testing" Google ends every sign-in
+after 7 days, and moving it to "In production" needs a home page and a privacy policy.
 """
 
 import os
 import sys
 import json
+import secrets
+import time
 import webbrowser
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -48,17 +48,22 @@ REDIRECT_URI = "http://127.0.0.1:8080/callback"
 PORT = 8080
 
 _auth_code = None
+_refused = False
+_state = secrets.token_urlsafe(16)      # proves that the answer belongs to the page opened here
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
     """Handles the OAuth2 callback from Google."""
 
     def do_GET(self):
-        global _auth_code
+        global _auth_code, _refused
         query = urllib.parse.urlparse(self.path).query
         params = urllib.parse.parse_qs(query)
 
-        if "code" in params:
+        if not params or params.get("state", [""])[0] != _state:
+            self.send_response(404)         # the browser asking for an icon, or somebody else's answer
+            self.end_headers()
+        elif "code" in params:
             _auth_code = params["code"][0]
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -79,7 +84,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
             """)
         else:
             error = params.get("error", ["Unknown authorization error"])[0]
-            _auth_code = None
+            _refused = True
             self.send_response(400)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -90,40 +95,43 @@ class CallbackHandler(BaseHTTPRequestHandler):
 
 
 def _load_client_credentials():
-    """Extracts client_id and client_secret from credentials.json or .env."""
+    """Extracts client_id and client_secret from credentials.json or .env, and whether it is a desktop client."""
     client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
     client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    desktop = False
 
     if os.path.exists(CREDENTIALS_PATH):
         try:
             with open(CREDENTIALS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                desktop = "installed" in data
                 info = data.get("installed") or data.get("web") or data
                 client_id = info.get("client_id", client_id)
                 client_secret = info.get("client_secret", client_secret)
         except Exception as e:
             print(f"[Notice] Could not parse credentials.json: {e}")
 
-    return client_id, client_secret
+    return client_id, client_secret, desktop
 
 
 def main():
+    # A tick that the console can't print must not look like a failed sign-in
+    sys.stdout.reconfigure(errors="replace")
     print("=" * 60)
     print("      ALFRED / JARVIS — Google Calendar Authorization")
     print("=" * 60)
     print()
 
-    client_id, client_secret = _load_client_credentials()
+    client_id, client_secret, desktop = _load_client_credentials()
 
     if not client_id or not client_secret:
         print("[!] Missing Google OAuth Credentials.")
         print()
         print("Please follow these steps to obtain credentials:")
-        print(" 1. Visit: https://console.cloud.google.com/")
-        print(" 2. Enable 'Google Calendar API' in APIs & Services.")
-        print(" 3. Set OAuth Consent Screen -> External -> Add your Gmail as a Test User.")
-        print(" 4. Create OAuth Client ID -> Type: Desktop app (or Web App with redirect http://127.0.0.1:8080/callback).")
-        print(" 5. Download the JSON file and save it as: credentials.json in this folder:")
+        print(" 1. Visit: https://console.cloud.google.com/auth/overview/personal (Personal mode: only you, no weekly expiry).")
+        print(" 2. Create a new project, Type: Desktop app.")
+        print(" 3. Enable 'Google Calendar API' for that project in APIs & Services.")
+        print(" 4. Download the JSON file and save it as: credentials.json in this folder:")
         print(f"    {CREDENTIALS_PATH}")
         print("    (OR set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env)")
         print()
@@ -148,7 +156,8 @@ def main():
             flow = InstalledAppFlow.from_client_config(client_config, SCOPES)
 
         print("[*] Launching browser for Google authentication...")
-        creds = flow.run_local_server(port=PORT, prompt="consent", access_type="offline")
+        # A desktop client may come back on any free port; only a web client is tied to 8080
+        creds = flow.run_local_server(port=0 if desktop else PORT, prompt="consent", access_type="offline")
 
         with open(TOKEN_PATH, "w", encoding="utf-8") as f:
             f.write(creds.to_json())
@@ -165,11 +174,13 @@ def main():
 
     # Fallback Custom OAuth Flow
     global _auth_code
-    server = HTTPServer(('127.0.0.1', PORT), CallbackHandler)
+    server = HTTPServer(('127.0.0.1', 0 if desktop else PORT), CallbackHandler)
+    redirect_uri = f"http://127.0.0.1:{server.server_port}/callback"
 
     params = {
         "client_id": client_id,
-        "redirect_uri": REDIRECT_URI,
+        "redirect_uri": redirect_uri,
+        "state": _state,
         "response_type": "code",
         "scope": " ".join(SCOPES),
         "access_type": "offline",
@@ -179,9 +190,13 @@ def main():
 
     print("[*] Opening Google login in your default browser...")
     webbrowser.open(auth_url)
-    print(f"[*] Waiting for authentication callback on {REDIRECT_URI}...")
+    print(f"[*] Waiting for authentication callback on {redirect_uri}...")
 
-    server.handle_request()
+    server.timeout = 5
+    give_up = time.time() + 300
+    while not _auth_code and not _refused and time.time() < give_up:
+        server.handle_request()
+    server.server_close()
 
     if not _auth_code:
         print("[X] Failed to receive authorization code. Please try again.")
@@ -193,7 +208,7 @@ def main():
         "code": _auth_code,
         "client_id": client_id,
         "client_secret": client_secret,
-        "redirect_uri": REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "grant_type": "authorization_code"
     }
 

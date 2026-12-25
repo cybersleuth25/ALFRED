@@ -40,6 +40,11 @@ class ScreenPipeDaemon:
                     time.sleep(self.interval)
                     continue
 
+                import shared
+                if shared.alfred_halted:            # muted: he doesn't look either
+                    time.sleep(self.interval)
+                    continue
+
                 # 1. Take screenshot
                 screenshot = ImageGrab.grab()
                 

@@ -104,7 +104,7 @@ def install(patcher, mock_llm=True):
         name="alfred", display_name="Alfred", honorific="sir", personality_prompt="",
         get_title=lambda user_name: f"Master {user_name}")
     patcher.setattr(persona_engine, "get_active_persona", lambda: test_persona)
-    patcher.setattr(persona_engine, "switch_persona", lambda name: rec.switches.append(name) or f"Switched to {name}")
+    patcher.setattr(persona_engine, "switch_persona", lambda name, for_now=False: rec.switches.append(name) or f"Switched to {name}")
 
     # Lazily imported helpers that would start hardware, read mail or hit the network.
     study = types.ModuleType("study_mentor")
@@ -133,6 +133,8 @@ def install(patcher, mock_llm=True):
     patcher.setattr(shared, "push_mirror_mode", lambda v: None)
     patcher.setattr(llm_engine, "get_status_report", lambda: "Status report (mocked).")
     patcher.setattr(llm_engine, "_auto_save_memory", lambda *a, **k: None)
+    # Run as a script there is no test database: practice sentences ended up in his real memory
+    patcher.setattr(llm_engine.memory_engine, "save_conversation_turn", lambda *a, **k: None)
 
     # Label every fast-path handler so a tool-less reply still says which route answered.
     def labelled(handler):
@@ -183,6 +185,7 @@ def run_case(case: dict, rec: Recorder) -> Recorder:
 
     rec.reset()
     llm_engine._conversation_history.clear()
+    llm_engine._personal_at = 0.0
     state = case.get("state", {})
     shared.awaiting_study_confirmation = bool(state.get("awaiting_focus_confirmation"))
     shared.focus_mode_active = False

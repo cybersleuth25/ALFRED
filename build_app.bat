@@ -4,5 +4,5 @@
 cd /d "%~dp0"
 "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:assets\jarvis.ico /reference:System.Windows.Forms.dll /out:JARVIS.exe launcher\JarvisLauncher.cs
 if errorlevel 1 exit /b 1
-if "%1"=="--install" JARVIS.exe --install
+if "%1"=="--install" "%~dp0JARVIS.exe" --install
 echo Built JARVIS.exe

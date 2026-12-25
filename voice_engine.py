@@ -1,7 +1,9 @@
 import edge_tts
+import edge_voice
 import asyncio
 import tempfile
 import os
+import plain_speech
 import re
 import sys
 import ctypes
@@ -35,6 +37,24 @@ print("[Loading Voice Engine (Edge TTS / Kokoro Offline)]")
 VOICE = os.getenv("TTS_VOICE", "en-GB-RyanNeural")
 RATE = os.getenv("TTS_RATE", "-4%")
 PITCH = os.getenv("TTS_PITCH", "-5Hz")
+
+# The mood he answers in, heard as well as said: slower and lower for bad news, a touch brighter for good.
+_MOOD_SHIFT = {"sad": (-7, -4), "calm": (0, 0), "happy": (4, 4), "alert": (5, 0)}
+_mood = ""
+
+
+def set_mood(mood: str):
+    global _mood
+    _mood = (mood or "").lower()
+
+
+def _prosody() -> dict:
+    faster, higher = _MOOD_SHIFT.get(_mood, (0, 0))
+    try:
+        return {"rate": f"{int(RATE.rstrip('%')) + faster:+d}%", "pitch": f"{int(PITCH[:-2]) + higher:+d}Hz"}
+    except ValueError:
+        return {"rate": RATE, "pitch": PITCH}
+
 
 def _resolve_voice_for_text(text: str, base_voice: str) -> str:
     """
@@ -126,6 +146,16 @@ except ValueError:
 
 EDGE_HEDGE = os.getenv("TTS_EDGE_HEDGE", "true").strip().lower() in ("1", "true", "yes", "on")
 _kokoro_lock = threading.Lock()   # one synthesis at a time: boot warm-up, pre-rendering and live speech share the model
+HEDGE_AFTER = 0.7
+WARM_LINE = os.getenv("TTS_WARM_LINE", "true").strip().lower() in ("1", "true", "yes", "on")     # see edge_voice
+
+
+def get_ready():
+    """You have just stopped speaking, so he is about to."""
+    if WARM_LINE and TTS_ENGINE != "kokoro":
+        edge_voice.get_ready()
+
+
 _RE_DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 _PARTIAL = ".partial"             # marks a cache folder whose clips are still being written
 
@@ -188,9 +218,17 @@ def _kokoro_clips(text: str, cache_path: str, index: int) -> list:
 
 async def _edge_clip(text: str, path: str) -> bool:
     voice = _resolve_voice_for_text(text, VOICE)
+    if WARM_LINE:
+        try:
+            audio = await edge_voice.clip(text, voice, **_prosody())
+            with open(path, "wb") as f:
+                f.write(audio)
+            return True
+        except Exception as e:
+            print(f"[Voice] The open line failed ({type(e).__name__}); using a new one.")
     for attempt in range(3):
         try:
-            await edge_tts.Communicate(text, voice, rate=RATE, pitch=PITCH).save(path)
+            await edge_tts.Communicate(text, voice, **_prosody()).save(path)
             if os.path.exists(path) and os.path.getsize(path) >= 100:
                 return True
         except Exception as e:
@@ -202,24 +240,28 @@ async def _edge_clip(text: str, path: str) -> bool:
 
 async def _edge_clip_hedged(text: str, path: str) -> bool:
     """
-    The opening clip of a reply, asked for twice at once; whichever answer lands first is used.
-
-    Each Edge request opens its own connection and usually takes ~1.1 s, but one in four takes
-    1.6-2.5 s. That slow tail is the silence you notice, and a second request is the cheap way
-    to dodge it. Only the first clip of an utterance does this: later ones are synthesised
-    while he is already talking, where a slow answer costs nothing.
+    The opening clip of a reply. If it hasn't come within HEDGE_AFTER it is asked for a second time, and whichever
+    lands first is used: about one request in eight takes a second or two longer than the rest, and that is the
+    silence you notice. Later clips are made while he is already talking, where a slow one costs nothing.
     """
-    parts = {}
+    parts, pending, winner = {}, set(), None
     for tag in ("a", "b"):
         part = f"{path}.{tag}.part"
-        parts[asyncio.create_task(_edge_clip(text, part))] = part
-    pending, winner = set(parts), None
-    while pending and winner is None:
-        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            if not task.cancelled() and task.exception() is None and task.result():
-                winner = parts[task]
-                break
+        task = asyncio.create_task(_edge_clip(text, part))
+        parts[task] = part
+        pending.add(task)
+        deadline = time.monotonic() + HEDGE_AFTER if tag == "a" else None
+        while pending and winner is None:
+            left = None if deadline is None else max(0.0, deadline - time.monotonic())
+            done, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if not task.cancelled() and task.exception() is None and task.result():
+                    winner = parts[task]
+                    break
+            if not done:
+                break       # too slow: ask again
+        if winner:
+            break
     for task in pending:
         task.cancel()
     await asyncio.gather(*pending, return_exceptions=True)
@@ -357,20 +399,26 @@ WARM_PHRASES = ("One moment, {h}.", "Certainly, {h}.", "Of course, {h}.", "Right
 # What he says when you call his name. Kept to a word or two: it is spoken before he starts
 # listening, so every extra word is time you spend waiting to give your command.
 WAKE_ACKS = {
-    "alfred": ("Sir?", "Yes, sir?", "At your service, sir."),
-    "jarvis": ("Sir?", "Yes, sir?", "At your service, sir.", "For you, sir, always."),
-    "friday": ("Yeah, boss?", "I'm here, boss.", "What do you need, boss?"),
+    "alfred": ("Sir?", "Yes, sir?", "I'm here, sir.", "Go on, sir.", "What is it, sir?", "I'm listening, sir.", "Right here, sir.", "Mm? Yes, sir."),
+    "jarvis": ("Sir?", "Yes, sir?", "Go ahead, sir.", "For you, sir, always.", "Listening, sir.", "Right here, sir."),
+    "friday": ("Yeah, boss?", "I'm here, boss.", "What do you need, boss?", "Go for it, boss.", "What's up, boss?"),
 }
 
 
+_last_acks = deque(maxlen=4)
+
+
 def wake_ack(persona_name: str) -> str:
+    """Never one of the last four."""
     import random
-    return random.choice(WAKE_ACKS.get((persona_name or "").lower(), WAKE_ACKS["alfred"]))
+    every = WAKE_ACKS.get((persona_name or "").lower(), WAKE_ACKS["alfred"])
+    _last_acks.append(random.choice([a for a in every if a not in _last_acks] or every))
+    return _last_acks[-1]
 
 
 def _stream_cache_dir(voice_key: str, text: str) -> str:
     import hashlib
-    return os.path.join(AUDIO_CACHE_DIR, hashlib.md5(f"{voice_key}_{RATE}_{PITCH}_{text}".encode("utf-8")).hexdigest())
+    return os.path.join(AUDIO_CACHE_DIR, hashlib.md5(f"{voice_key}_{_prosody()['rate']}_{_prosody()['pitch']}_{text}".encode("utf-8")).hexdigest())
 
 
 def warm_phrase_cache(honorifics=("sir", "boss"), persona_name: str = "alfred"):
@@ -418,12 +466,15 @@ def _notify_playback(path):
 
 def _sanitize_for_tts(text: str) -> str:
     """Strip problematic characters for TTS while preserving Latin and Devanagari Hindi characters."""
+    text = plain_speech.without_code(text)
     # Fix garbled UTF-8 degree symbols and arrows
     text = text.replace("Â°", "°").replace("â", "→")
     # Replace degree symbol with word for clean speech
     text = text.replace("°C", " degrees Celsius").replace("°F", " degrees Fahrenheit").replace("°", " degrees")
     # Strip non-printable control characters, but PRESERVE Devanagari (\u0900-\u097F), Latin, numbers, and punctuation
     text = re.sub(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '', text)
+    # A scrap of code inside a sentence: its words, without the punctuation nobody would say
+    text = re.sub(r'`([^`\n]+)`', lambda m: re.sub(r'[:;{}<>=()\[\]"$|\\/-]+', ' ', m.group(1)), text)
     # Strip markdown symbols (*, **, #, `, ~)
     text = re.sub(r'[*#`~_]', '', text)
     # Remove [MOOD: xxx] tags
@@ -431,6 +482,46 @@ def _sanitize_for_tts(text: str) -> str:
     # Collapse extra whitespace
     text = re.sub(r'\s+', ' ', text).strip()
     return text
+
+AFTER_LAST_SOUND = 0.15     # seconds a clip is left running after its last audible sound
+
+
+def _sound_length(path: str) -> float:
+    """Seconds until the clip's last audible sound. Edge's clips go on for 0.9 s of silence after it: to you he has
+    finished, but he was still "speaking", and the first words of a prompt answer went unheard."""
+    try:
+        import numpy as np
+        import soundfile as sf
+        pcm, rate = sf.read(path, dtype="float32", always_2d=True)
+        level = np.abs(pcm).max(axis=1)
+        return float(np.nonzero(level > max(0.004, level.max() * 0.02))[0][-1]) / rate
+    except Exception:
+        return float("inf")     # can't tell: play all of it
+
+
+async def _play_out(mci, buf, path: str):
+    """Wait for the clip that is playing: until its last sound, or until he is stopped."""
+    mci('set alfred_audio time format milliseconds', None, 0, 0)
+    started = time.time()
+    ends = await asyncio.to_thread(_sound_length, path) + AFTER_LAST_SOUND
+    while not _stop_flag.is_set():
+        if _pause_flag.is_set():
+            mci('pause alfred_audio', None, 0, 0)
+            paused = time.time()
+            while _pause_flag.is_set() and not _stop_flag.is_set():
+                await asyncio.sleep(0.1)
+            started += time.time() - paused
+            if not _stop_flag.is_set():
+                mci('resume alfred_audio', None, 0, 0)
+        mci('status alfred_audio mode', buf, 128, 0)
+        if buf.value.strip().lower() != 'playing':
+            break
+        mci('status alfred_audio position', buf, 128, 0)
+        # The clock as well: for the first second Windows gives a position that is far ahead of the sound
+        if time.time() - started >= ends and buf.value.strip().isdigit() and int(buf.value) >= ends * 1000:
+            break
+        await asyncio.sleep(0.03)
+
 
 async def _speak_async(text: str):
     """Generate speech using Edge TTS and play it (interruptible)."""
@@ -477,19 +568,7 @@ async def _speak_async(text: str):
             _is_speaking.set()
             
             buf = ctypes.create_unicode_buffer(128)
-            while not _stop_flag.is_set():
-                # Handle pause: if paused, pause MCI playback and wait
-                if _pause_flag.is_set():
-                    mci('pause alfred_audio', None, 0, 0)
-                    while _pause_flag.is_set() and not _stop_flag.is_set():
-                        await asyncio.sleep(0.1)
-                    if not _stop_flag.is_set():
-                        mci('resume alfred_audio', None, 0, 0)
-                
-                mci('status alfred_audio mode', buf, 128, 0)
-                if buf.value.strip().lower() != 'playing':
-                    break
-                await asyncio.sleep(0.05)
+            await _play_out(mci, buf, tmp_path)
                 
             mci('close alfred_audio', None, 0, 0)
             _notify_playback(None)
@@ -499,12 +578,21 @@ async def _speak_async(text: str):
     _last_spoken_time = time.time()
     _is_speaking.clear()
 
+def _muted() -> bool:
+    import shared
+    return bool(getattr(shared, "alfred_halted", False))
+
+
 def speak(text: str):
     """Generates audio from text using Microsoft Edge Neural TTS with Full-Duplex Barge-In support."""
+    if _muted():
+        return
     try:
         _stop_flag.clear()
         _pause_flag.clear()
         clean_text = _sanitize_for_tts(text)
+        if not clean_text:
+            return
         _note_spoken(clean_text)
         try:
             print(f"[Voice] Speaking ({VOICE}): {clean_text[:80]}...")
@@ -539,7 +627,7 @@ async def synthesize_to_file_async(text: str, output_path: str, voice: str = Non
     if not clean_text:
         clean_text = "Task completed, sir."
     selected_voice = voice or _resolve_voice_for_text(clean_text, VOICE)
-    communicate = edge_tts.Communicate(clean_text, selected_voice, rate=RATE, pitch=PITCH)
+    communicate = edge_tts.Communicate(clean_text, selected_voice, **_prosody())
     await communicate.save(output_path)
     return output_path
 
@@ -565,6 +653,8 @@ def speak_streamed(sentence_queue: thread_queue.Queue, first_chunk: str = None):
         sentence_queue: Queue of sentence strings (None = EOF marker)
         first_chunk: Optional first sentence to speak immediately (already pulled from queue)
     """
+    if _muted():
+        return
     try:
         _stop_flag.clear()
         _pause_flag.clear()
@@ -582,6 +672,7 @@ def speak_streamed(sentence_queue: thread_queue.Queue, first_chunk: str = None):
         _is_speaking.clear()
         print(f"[Voice Streaming Error]: {e}")
     finally:
+        set_mood("")        # the next thing he says is a new matter
         try:
             import barge_in_engine
             barge_in_engine.stop_monitoring()
@@ -694,19 +785,7 @@ async def _speak_streamed_async(sentence_queue: thread_queue.Queue, first_chunk:
             show_caption(tmp_path)
             
             buf = ctypes.create_unicode_buffer(128)
-            while not _stop_flag.is_set():
-                # Handle pause
-                if _pause_flag.is_set():
-                    mci('pause alfred_audio', None, 0, 0)
-                    while _pause_flag.is_set() and not _stop_flag.is_set():
-                        await asyncio.sleep(0.1)
-                    if not _stop_flag.is_set():
-                        mci('resume alfred_audio', None, 0, 0)
-                
-                mci('status alfred_audio mode', buf, 128, 0)
-                if buf.value.strip().lower() != 'playing':
-                    break
-                await asyncio.sleep(0.05)
+            await _play_out(mci, buf, tmp_path)
             
             mci('close alfred_audio', None, 0, 0)
             _notify_playback(None)
@@ -729,6 +808,10 @@ def is_speaking() -> bool:
 def get_last_spoken_time() -> float:
     """Returns timestamp when speech playback last stopped."""
     return _last_spoken_time
+
+def recently_spoken() -> str:
+    """His last few sentences."""
+    return " ".join(_recent_spoken) or _last_spoken_text
 
 def get_last_spoken_text() -> str:
     """Returns the text Alfred last spoke."""

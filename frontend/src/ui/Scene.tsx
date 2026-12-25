@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowUpRight } from '@phosphor-icons/react';
 import { PERSONAS, personaLabel, type Alfred } from '../lib/useAlfred';
+import { greeting } from '../lib/greeting';
 import type { Room } from './room';
 import Sheet from './Sheet';
 
@@ -15,12 +16,6 @@ function mmss(sec: number) {
 
 function hhmm(at: number) {
   return new Date(at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-}
-
-function greeting(honorific: string) {
-  const h = new Date().getHours();
-  const part = h < 5 ? 'evening' : h < 12 ? 'morning' : h < 17 ? 'afternoon' : 'evening';
-  return `Good ${part}, ${honorific}.`;
 }
 
 type Side = 'left' | 'right';

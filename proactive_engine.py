@@ -8,6 +8,9 @@ worth interrupting for:
   * calendar  - an event starts within ALFRED_MEETING_LEAD minutes (urgent)
   * email     - new unread mail the fast model judges important (normal);
                 the backlog that was already unread at boot is never announced
+  * plans     - a test, an interview or the like is over, or the evening has come: he asks how it
+                went (see plans_engine), once, and only when they are alone at the desk and unoccupied
+  * sign-in   - Google is about to end the calendar sign-in, or has ended it (normal, once a day)
 
 What happens to an alert:
 
@@ -30,7 +33,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import shared
 
@@ -104,7 +107,9 @@ def _calendar_alerts(now_ts: float) -> list:
     if now_ts - _events_at >= CALENDAR_POLL:
         try:
             from tools import calendar_tools
-            _events = calendar_tools.list_upcoming_events(hours=3)
+            events = calendar_tools.list_upcoming_events(hours=3)
+            if events or not calendar_tools.unreachable():      # no internet for a moment doesn't mean no meetings
+                _events = events
         except Exception as e:
             print(f"[Proactive] Calendar poll failed: {e}")
         _events_at = now_ts
@@ -201,9 +206,9 @@ def _important_emails(mails: list) -> list:
         'Reply with JSON only: {"important": [{"index": <n>, "why": "<8 words max>"}]}'
     )
     try:
-        client, model = shared.get_brain(smart=False)
-        res = client.chat.completions.create(
-            model=model, messages=[{"role": "user", "content": prompt}],
+        import brain_pool
+        res = brain_pool.quietly(
+            messages=[{"role": "user", "content": prompt}],
             temperature=0.0, max_tokens=300, response_format={"type": "json_object"},
         )
         picks = json.loads(res.choices[0].message.content or "{}").get("important", [])
@@ -218,6 +223,62 @@ def _important_emails(mails: list) -> list:
         return []
 
 
+def _sign_in_alerts(now: datetime) -> list:
+    """Say it before the calendar goes quiet, not after."""
+    try:
+        from tools import calendar_tools
+        if not os.path.exists(calendar_tools.TOKEN_PATH):
+            return []
+        gone, ends = calendar_tools._known_auth_error(), calendar_tools.sign_in_ends()
+    except Exception as e:
+        print(f"[Proactive] Calendar sign-in check failed: {e}")
+        return []
+    if not gone and not (ends and ends - now < timedelta(hours=30)):
+        return []
+    when = "has ended" if gone or ends <= now else f"ends {'today' if ends.date() == now.date() else 'tomorrow'}"
+    return [{
+        "key": f"signin:{now.date()}", "urgent": False, "kind": "sign-in", "telegram": "",
+        "line": f"Your Google Calendar sign-in {when}, {{sir}}. Say \"sign in to my calendar\" and I'll open the page.",
+        "facts": f"The Google Calendar sign-in {when}.",
+    }]
+
+
+# ── Asking how it went ─────────────────────────────────────────────────────
+
+def _good_moment(now: datetime) -> bool:
+    """To be asked about one's exam or one's date: alone, at the desk, and not in the middle of something."""
+    if not _owner_present() or _busy() or _quiet_hours(now) or time.time() - _last_normal_at < NORMAL_COOLDOWN:
+        return False
+    if any(getattr(shared, flag, False) for flag in ("alfred_halted", "omega_active", "alfred_awake", "focus_mode_active")):
+        return False
+    if getattr(shared, "context_current_activity", "") in ("communication", "entertainment", "media"):
+        return False
+    try:
+        import directed_speech_engine
+        import greeting_engine
+        facing, others = directed_speech_engine.presence()
+        return not others and facing is not False and greeting_engine.gone_a_while()
+    except Exception as e:
+        print(f"[Proactive] {e}")
+        return False
+
+
+def _ask_after(now: datetime):
+    global _last_normal_at
+    import plans_engine
+    import persona_engine
+    if not plans_engine.enabled():
+        return
+    plans_engine.look(now)
+    if not _good_moment(now):
+        return
+    question = plans_engine.question(persona_engine.get_active_persona().honorific, now)
+    if question:
+        print(f"[Proactive] asking: {question['line']}")
+        plans_engine.speak_up(question)
+        _last_normal_at = time.time()
+
+
 # ── Delivery ───────────────────────────────────────────────────────────────
 
 def _compose(alert: dict) -> str:
@@ -225,9 +286,8 @@ def _compose(alert: dict) -> str:
     persona = persona_engine.get_active_persona()
     title = persona.get_title(USER_NAME)
     try:
-        client, model = shared.get_brain(smart=False)
-        res = client.chat.completions.create(
-            model=model,
+        import brain_pool
+        res = brain_pool.quietly(
             messages=[
                 {"role": "system", "content": (
                     f"{persona.personality_prompt}\n\nYou are interrupting {title} with something they should know. "
@@ -250,6 +310,13 @@ def _compose(alert: dict) -> str:
     return f"Pardon the interruption, {h}. {alert['facts']}"
 
 
+def _in_his_words(alert: dict) -> str:
+    if "line" not in alert:
+        return _compose(alert)
+    import persona_engine
+    return alert["line"].format(sir=persona_engine.get_active_persona().honorific)
+
+
 def _numbers(text: str) -> set:
     return {n.lstrip("0") or "0" for n in re.findall(r"\d+", text)}
 
@@ -270,19 +337,19 @@ def _deliver(alert: dict, now: datetime) -> bool:
                 shared.push_notification(alert["telegram"])
             except Exception as e:
                 print(f"[Proactive] Telegram send failed: {e}")
-        return True
+        return alert["kind"] != "sign-in"       # that one can wait until they are back
 
     if getattr(shared, "alfred_halted", False):
         return not urgent  # muted: keep an urgent one until unmuted (or until it expires)
     if not urgent:
         if _quiet_hours(now) or getattr(shared, "omega_active", False):
-            return True
+            return alert["kind"] != "sign-in"
         if time.time() - _last_normal_at < NORMAL_COOLDOWN:
             return False  # try again on a later tick
     if _busy():
         return False
 
-    line = _compose(alert)
+    line = _in_his_words(alert)
     if _busy():  # a conversation started while we composed
         return False
     import persona_engine
@@ -298,7 +365,7 @@ def _deliver(alert: dict, now: datetime) -> bool:
 def _tick():
     now_ts = time.time()
     now = datetime.now()
-    alerts = _calendar_alerts(now_ts) + _email_alerts(now_ts)
+    alerts = _calendar_alerts(now_ts) + _email_alerts(now_ts) + _sign_in_alerts(now)
     # Urgent first; one spoken interruption per tick is plenty
     for alert in sorted(alerts, key=lambda a: not a["urgent"]):
         if alert["key"] in _announced:
@@ -308,7 +375,8 @@ def _tick():
             _announced.add(alert["key"])
             _mail_pending.pop(alert["key"], None)
             if _spoke_at != spoke_before:
-                break  # the rest stay queued for a later tick
+                return  # the rest stay queued for a later tick
+    _ask_after(now)
 
 
 def _loop():

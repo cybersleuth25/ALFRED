@@ -14,31 +14,14 @@ import memory_engine
 from datetime import datetime
 
 # Emotion -> Tone Adaptation Instructions for Alfred's LLM
+_SEEN = "From the camera, which is often wrong, they look {}. Never mention the camera or say how they look. "
 EMOTION_TONE_MAP = {
-    "happy": (
-        "USER MOOD: HAPPY / ENERGETIC. "
-        "Tone adjustment: Be witty, cheerful, and share in their positive energy. Keep your charming British wit sharp."
-    ),
-    "sad": (
-        "USER MOOD: SUBDUED / SAD. "
-        "Tone adjustment: Adopt a gentle, compassionate, and supportive tone. Be concise, do not overload them, and offer sincere assistance."
-    ),
-    "angry": (
-        "USER MOOD: FRUSTRATED / STRESSED. "
-        "Tone adjustment: Be exceptionally calm, highly efficient, and direct. Avoid unnecessary chatter; execute instructions swiftly and cleanly."
-    ),
-    "tired": (
-        "USER MOOD: TIRED / FATIGUED. "
-        "Tone adjustment: Speak with soft brevity and calm warmth. Gently remind them to rest or hydrate if appropriate."
-    ),
-    "surprised": (
-        "USER MOOD: SURPRISED / CURIOUS. "
-        "Tone adjustment: Be engaging, clear, and provide context quickly to satisfy their curiosity."
-    ),
-    "neutral": (
-        "USER MOOD: NEUTRAL / FOCUSED. "
-        "Tone adjustment: Standard polished butler persona. Crisp, helpful, and professional."
-    ),
+    "happy": _SEEN.format("cheerful") + "Be lighter, and let the wit out.",
+    "sad": _SEEN.format("low") + "Be gentler and say less. If they give you an opening, ask how they are.",
+    "angry": _SEEN.format("frustrated") + "Stay calm, be quick and useful, no jokes.",
+    "tired": _SEEN.format("tired") + "Be soft and brief.",
+    "surprised": _SEEN.format("surprised") + "Be clear and get to the point.",
+    "neutral": "",
 }
 
 _last_log_time = 0

@@ -61,6 +61,18 @@ def setup_test_db(monkeypatch):
     conn.commit()
     conn.close()
 
+    # The real calendar sign-in and what he has asked or offered belong to no test
+    import plans_engine
+    from tools import calendar_tools
+    nowhere = os.path.join(tempfile.gettempdir(), "alfred_test_no_such_file.json")
+    monkeypatch.setattr(calendar_tools, "TOKEN_PATH", nowhere)
+    monkeypatch.setattr(calendar_tools, "SIGN_IN_ENDS", __import__("pathlib").Path(nowhere + ".ends"))
+    monkeypatch.setattr(calendar_tools, "_auth_error", None)
+    monkeypatch.setattr(calendar_tools, "_unreachable_at", 0.0)
+    for name in ("_offer", "_asked", "_to_ask"):
+        monkeypatch.setattr(plans_engine, name, None)
+    monkeypatch.setattr(plans_engine, "_ready", {})
+
     # 2. Provide a deterministic dummy embedding generator using the active
     # embedding dimension. This keeps the fixture aligned with the FAISS index.
     # based on the content of the string to test vector similarities.

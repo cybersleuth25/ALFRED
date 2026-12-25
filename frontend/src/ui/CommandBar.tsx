@@ -25,6 +25,8 @@ interface CommandBarProps {
   view: View;
   onView: (v: View) => void;
   recording: boolean;
+  /** Claude Code is busy with a coding job */
+  working: boolean;
   personaLabel: string;
   onSend: (text: string) => Promise<void>;
   suggestions: string[];
@@ -118,6 +120,7 @@ const CommandBar = forwardRef<HTMLInputElement, CommandBarProps>(function Comman
                 <span className="relative">
                   <NavIcon size={20} weight={on ? 'fill' : 'regular'} />
                   {id === 'notes' && p.recording && <span className="rec-blink absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-danger" aria-label="Recording" />}
+                  {id === 'work' && p.working && <span className="rec-blink absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-accent" aria-label="Working" />}
                 </span>
                 <span className="tip" aria-hidden>
                   {label} <span className="ml-1 font-mono text-[11px] text-ink-3">{i + 1}</span>

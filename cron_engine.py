@@ -104,7 +104,7 @@ class AlfredCronEngine:
                 now = time.time()
                 # Warn only once every 30 minutes
                 if now - self.last_battery_warning > 1800:
-                    success = self._safe_speak(f"Pardon the interruption sir, but your system battery is critically low at {percent}%. I strongly advise connecting to a power source.")
+                    success = self._safe_speak(f"The laptop is down to {percent} percent, sir. Best plug it in before it gives up on you.")
                     if success:
                         self.last_battery_warning = now
                     # Also push to phone
@@ -120,10 +120,13 @@ class AlfredCronEngine:
     @_tracked("posture_check")
     def posture_check(self):
         """A friendly reminder to sit up straight and drink water."""
+        import context_engine
+        if not context_engine.is_user_working() or time.time() - context_engine._last_remark.get("break", 0) < 3600:
+            return  # nobody there, or told to take a break within the hour
         phrases = [
-            f"Excuse me Master {USER_NAME}, you've been working for quite some time. Please remember to hydrate and adjust your posture.",
-            "A quick reminder to drink some water and stretch your legs, sir.",
-            "Pardon me sir, but it has been a few hours. I recommend a quick break to hydrate."
+            "When did you last have some water, sir? Now would be a good time.",
+            "Sit up a little, sir, and have a glass of water. Your back will thank you.",
+            f"You've been at it for hours, Master {USER_NAME}. Do have something to drink."
         ]
         self._safe_speak(random.choice(phrases))
 
@@ -131,9 +134,9 @@ class AlfredCronEngine:
     def evening_signoff(self):
         """Scheduled for late evening."""
         phrases = [
-            f"It is getting quite late, Master {USER_NAME}. Don't forget to wrap up your tasks and get some rest.",
-            "Sir, it is half past eleven. May I suggest winding down for the night?",
-            "Pardon the interruption, but it is quite late. You should get some rest soon, sir."
+            f"It's getting late, Master {USER_NAME}. Whatever is left will keep until morning.",
+            "I'd be happier if you turned in soon, sir.",
+            "You've done enough for one day, sir. Do get some sleep."
         ]
         self._safe_speak(random.choice(phrases))
 
@@ -276,9 +279,9 @@ class AlfredCronEngine:
         import study_mentor
 
         bedtime_phrases = [
-            f"Master {USER_NAME}, it is time to wind down. Your body and mind need rest to perform tomorrow. Please begin wrapping up.",
-            "Sir, your bedtime reminder. Shut the laptop, put the phone away, and get some sleep. That is an order.",
-            f"It is late, Master {USER_NAME}. I am recommending you stop working now. Tomorrow's productivity depends on tonight's rest.",
+            f"Time to wind down, Master {USER_NAME}. Finish the sentence you're on, and let the rest wait.",
+            "Bed, sir. Laptop shut, phone out of reach. I shall pretend that was a suggestion.",
+            f"It's late, Master {USER_NAME}, and you look after yourself badly enough as it is. Off to bed.",
         ]
         self._safe_speak(random.choice(bedtime_phrases))
 

@@ -31,6 +31,11 @@ _HALLUCINATION_PHRASES = {
 }
 
 
+# From the ends of videos it was trained on. Nobody says these to him, however sure it sounds.
+_NEVER_SAID = {"thanks for watching", "thank you for watching", "please subscribe", "like and subscribe",
+               "see you next time", "see you in the next video", "subtitles by the amaraorg community"}
+
+
 def audio_rms(audio) -> float:
     """Loudness of the speech in a speech_recognition AudioData: RMS of its loudest 30% of
     30 ms frames, so the silence before/after a short phrase doesn't drag it down."""
@@ -76,6 +81,56 @@ def is_prompt_echo(words: list) -> bool:
     )
 
 
+_RE_PROPER = re.compile(r"(?<![.!?:]\s)(?<!^)\b[A-Z][a-z]{4,}(?:\s+[A-Z][a-z]{3,})?")
+
+
+def names_in(text: str, limit: int = 6) -> list:
+    """Names of people and places in what he just said: likely to come back in the next question, and
+    exactly what a transcriber gets wrong when nobody tells it ("chicken manure" for Chikkamagaluru)."""
+    return list(dict.fromkeys(_RE_PROPER.findall(text or "")))[:limit]
+
+
+def _projects(limit: int = 20) -> list:
+    """The user's own project folders, next to this one: made-up words no transcriber can know."""
+    try:
+        from tools import folders
+        names = []
+        for path in sorted(folders.projects().values(), key=folders.last_worked_on, reverse=True):
+            for n in (path.name, folders.title(path)):
+                if re.fullmatch(r"(?=.{4,22}$)[A-Za-z]+(?:[ -][A-Za-z]+){0,2}", n) and n.lower() not in ("wild", "muslim", "new folder", *(k.lower() for k in names)):
+                    names.append(n)
+        return names[:limit]
+    except Exception:
+        return []
+
+
+# Words he is told to expect. Whisper reads only the last couple of hundred tokens, so this stays short.
+# STT_VOCABULARY in .env: names of people, places and things you talk about, separated by commas.
+VOCABULARY = list(dict.fromkeys([
+    *(w.strip() for w in os.getenv("STT_VOCABULARY", "").split(",") if w.strip()), *_projects(),
+    "VS Code", "Claude Code", "WhatsApp", "Spotify", "YouTube"]))[:36]
+
+
+def _worked_on() -> list:
+    """The projects Claude Code was last given: the likeliest names to be said next."""
+    try:
+        from tools import coding_jobs
+        return list(dict.fromkeys(j["name"] for _, j in sorted(coding_jobs._jobs().items(), reverse=True)))[:3]
+    except Exception:
+        return []
+
+
+def whisper_prompt(recent_reply: str = "") -> str:
+    return ", ".join(dict.fromkeys([*_CALL_NAMES, *_OTHER_NAMES, *VOCABULARY, *_worked_on(), *names_in(recent_reply), *_HINGLISH_HINT])) + "."
+
+
+def only_repeats(text: str, names: list) -> bool:
+    """Two or more words, all of them from `names`: the hint read back, not something said."""
+    words = re.findall(r"\w+", (text or "").lower())
+    known = set(re.findall(r"\w+", " ".join(names).lower()))
+    return len(words) >= 2 and bool(known) and all(w in known for w in words)
+
+
 def is_stuck_loop(words: list) -> bool:
     """The same word four times running. Short words are exempt: people do say "no no no no"
     and "stop stop stop stop"."""
@@ -87,6 +142,8 @@ def is_whisper_hallucination(text: str, segments=None, rms: float = float("inf")
     norm = re.sub(r"[^\w\s]", "", (text or "").lower()).strip()
     norm = re.sub(r"\s+", " ", norm)
     if not norm or not _allowed_script(text):
+        return True
+    if norm in _NEVER_SAID:
         return True
     words = norm.split()
     if is_prompt_echo(words) or is_stuck_loop(words):

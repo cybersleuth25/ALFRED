@@ -26,35 +26,92 @@ from datetime import datetime
 import shared
 import security_engine
 
-# ── UniFace Setup ──
+# ── Models ──
+# Loaded the first time they are needed, not at startup: together they take 6 to 10 seconds, and he
+# can listen and answer without them.
 UNIFACE_AVAILABLE = False
 uniface_analyzer = None
-try:
-    from uniface import FaceAnalyzer
-    uniface_analyzer = FaceAnalyzer()
-    UNIFACE_AVAILABLE = True
-    print("[Vision Engine] UniFace FaceAnalyzer initialized.")
-except ImportError:
-    print("[Vision Engine] uniface not installed. UniFace facial emotion features disabled.")
-except Exception as e:
-    print(f"[Vision Engine] UniFace init failed: {e}")
-
-# ── YOLOv8 Tracking Setup ──
 YOLO_AVAILABLE = False
 yolo_model = None
-try:
-    from ultralytics import YOLO
-    _yolo_path = os.path.join(os.path.dirname(__file__), "yolov8n.pt")
-    if os.path.exists(_yolo_path):
-        yolo_model = YOLO(_yolo_path)
-    else:
-        yolo_model = YOLO("yolov8n.pt")
-    YOLO_AVAILABLE = True
-    print("[Vision Engine] YOLOv8 tracking loaded.")
-except ImportError:
-    print("[Vision Engine] ultralytics not installed. Tracking fallback active.")
-except Exception as e:
-    print(f"[Vision Engine] YOLOv8 init failed: {e}")
+MEDIAPIPE_AVAILABLE = False
+hand_landmarker = None
+mp = None
+_models_lock = threading.Lock()
+_models_loaded = False
+
+
+def load_models():
+    """Load the camera models, once. Safe to call from any thread; later calls return at once."""
+    global _models_loaded
+    with _models_lock:
+        if not _models_loaded:
+            _load_uniface()
+            _load_yolo()
+            _load_hand_landmarker()
+            _models_loaded = True
+
+
+def _load_uniface():
+    global UNIFACE_AVAILABLE, uniface_analyzer
+    try:
+        from uniface import FaceAnalyzer
+        uniface_analyzer = FaceAnalyzer()
+        UNIFACE_AVAILABLE = True
+        print("[Vision Engine] UniFace FaceAnalyzer initialized.")
+    except ImportError:
+        print("[Vision Engine] uniface not installed. UniFace facial emotion features disabled.")
+    except Exception as e:
+        print(f"[Vision Engine] UniFace init failed: {e}")
+
+
+def _load_yolo():
+    global YOLO_AVAILABLE, yolo_model
+    try:
+        from ultralytics import YOLO
+        _yolo_path = os.path.join(os.path.dirname(__file__), "yolov8n.pt")
+        if os.path.exists(_yolo_path):
+            yolo_model = YOLO(_yolo_path)
+        else:
+            yolo_model = YOLO("yolov8n.pt")
+        YOLO_AVAILABLE = True
+        print("[Vision Engine] YOLOv8 tracking loaded.")
+    except ImportError:
+        print("[Vision Engine] ultralytics not installed. Tracking fallback active.")
+    except Exception as e:
+        print(f"[Vision Engine] YOLOv8 init failed: {e}")
+
+
+def _load_hand_landmarker():
+    global MEDIAPIPE_AVAILABLE, hand_landmarker, mp
+    try:
+        import mediapipe as mp
+        _hand_model_path = os.path.join(os.path.dirname(__file__), "hand_landmarker.task")
+        if os.path.exists(_hand_model_path):
+            BaseOptions = mp.tasks.BaseOptions
+            HandLandmarker = mp.tasks.vision.HandLandmarker
+            HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+            VisionRunningMode = mp.tasks.vision.RunningMode
+
+            options = HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=_hand_model_path),
+                running_mode=VisionRunningMode.IMAGE,
+                num_hands=1,
+                min_hand_detection_confidence=0.5,
+                min_hand_presence_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+            hand_landmarker = HandLandmarker.create_from_options(options)
+            MEDIAPIPE_AVAILABLE = True
+            print("[Vision Engine] MediaPipe Hand Landmarker loaded.")
+        else:
+            print(f"[Vision Engine] Hand model not found at: {_hand_model_path}")
+            print("  Download from: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
+    except ImportError:
+        print("[Vision Engine] mediapipe not installed. Run: pip install mediapipe")
+        print("  Gesture controls will be disabled, but person detection will still work.")
+    except Exception as e:
+        print(f"[Vision Engine] MediaPipe init failed: {e}")
+
 
 # ── Subject & Object Persistence ──
 _tracked_subjects = {}  # {track_id: {"id": int, "first_seen": float, "last_seen": float, "dwell_seconds": int, "bbox": tuple, "active": bool}}
@@ -70,38 +127,6 @@ def _format_dwell(seconds: int) -> str:
     hours = minutes // 60
     min_rem = minutes % 60
     return f"{hours}h {min_rem:02d}m"
-
-# ── MediaPipe Hand Gesture Setup ──
-MEDIAPIPE_AVAILABLE = False
-hand_landmarker = None
-try:
-    import mediapipe as mp
-    _hand_model_path = os.path.join(os.path.dirname(__file__), "hand_landmarker.task")
-    if os.path.exists(_hand_model_path):
-        BaseOptions = mp.tasks.BaseOptions
-        HandLandmarker = mp.tasks.vision.HandLandmarker
-        HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
-        VisionRunningMode = mp.tasks.vision.RunningMode
-
-        options = HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=_hand_model_path),
-            running_mode=VisionRunningMode.IMAGE,
-            num_hands=1,
-            min_hand_detection_confidence=0.5,
-            min_hand_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
-        hand_landmarker = HandLandmarker.create_from_options(options)
-        MEDIAPIPE_AVAILABLE = True
-        print("[Vision Engine] MediaPipe Hand Landmarker loaded.")
-    else:
-        print(f"[Vision Engine] Hand model not found at: {_hand_model_path}")
-        print("  Download from: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
-except ImportError:
-    print("[Vision Engine] mediapipe not installed. Run: pip install mediapipe")
-    print("  Gesture controls will be disabled, but person detection will still work.")
-except Exception as e:
-    print(f"[Vision Engine] MediaPipe init failed: {e}")
 
 # ── DeepFace Emotion Setup ──
 # Removed: Emotion is now handled by UniFace.
@@ -256,8 +281,12 @@ def _vision_loop():
     global _hidden_duration, _last_bbox, _last_speed, _prev_center
     global _threat_score, _snapshot_cooldown, _gesture_cooldown, _tracked_subjects
 
+    load_models()
+    if _thread is not threading.current_thread():
+        return      # switched off and on again while loading; the newer thread carries on
     if not UNIFACE_AVAILABLE and not YOLO_AVAILABLE:
         print("[Vision Engine] Cannot start — neither UniFace nor YOLOv8 available.")
+        stop_vision_daemon()
         return
 
     print("[Vision Engine] Sentry Mode ACTIVE with ByteTrack Object Persistence.")
@@ -468,10 +497,6 @@ def start_vision_daemon():
     if _running:
         print("[Vision Engine] Already running.")
         return
-    if not UNIFACE_AVAILABLE and not YOLO_AVAILABLE:
-        print("[Vision Engine] Cannot start — Neither UniFace nor YOLOv8 available.")
-        return
-
     _running = True
     shared.sentry_active = True
     _thread = threading.Thread(target=_vision_loop, daemon=True, name="VisionEngine")

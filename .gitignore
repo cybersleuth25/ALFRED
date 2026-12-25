@@ -2,6 +2,7 @@
 .env
 credentials.json
 token.json
+token.json.part
 
 # SQLite databases (personal conversation history, facts, tasks)
 alfred_memory.db

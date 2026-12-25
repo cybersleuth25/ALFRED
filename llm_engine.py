@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import re
+from difflib import SequenceMatcher
 import time
 import random
 from datetime import datetime
@@ -20,11 +21,17 @@ if sys.platform == "win32":
 
 from tools import core_tools
 import laptop_commands
+import plain_speech
 import memory_engine
 import shared
 import persona_engine
 import commands
 import fact_learner
+import stt_guard
+import brain_pool
+import care_engine
+import plans_engine
+import voice_engine
 
 # ── Pre-compiled Regex Patterns (compiled once at module load) ──
 _RE_BRIGHTNESS = re.compile(r'(?:set |change )?brightness (?:to |at )?(\d+)')
@@ -136,11 +143,11 @@ _CANNED_FORMAL = {
     'hello': ["Hello, {sir}.", "Hello, {title}."],
     'hi': ["Hello, {sir}.", "Here, {sir}."],
     'hey': ["Yes, {sir}?", "Here, {sir}."],
-    'how are you': ["All systems in order, {sir}. Yourself?", "Quite well, {sir}. And you?"],
-    'good morning': ["Good morning, {title}.", "Morning, {sir}."],
-    'good evening': ["Good evening, {title}.", "Evening, {sir}."],
+    'how are you': ["Very well, {sir}, thank you. And how are you?", "All the better for being asked, {sir}. How are you keeping?"],
+    'good morning': ["Good morning, {title}. Did you sleep well?", "Good morning, {sir}. I hope you're rested."],
+    'good evening': ["Good evening, {title}. How was your day?", "Good evening, {sir}. A decent day, I hope?"],
     'good night': ["Good night, {sir}.", "Sleep well, {sir}. I'll keep watch."],
-    'thank you': ["Of course, {sir}.", "Always, {sir}."],
+    'thank you': ["Always, {sir}.", "My pleasure, {sir}."],
     'thanks': ["Of course, {sir}.", "Any time, {sir}."],
     'what can you do': ["Music, reminders, your calendar, news, web research, files, apps and whatever is on your screen, {sir}. Ask plainly and I'll tell you if I can't."],
     'who are you': ["{me}, {sir}. I look after your computer, your diary and, where possible, your good sense."],
@@ -238,6 +245,8 @@ def _auto_save_memory(user_msg: str, alfred_response: str):
         try:
             import knowledge_graph
             import threading
+            if not fact_learner.worth_reading(user_msg):
+                return          # "Can you watch my back?" tells him nothing worth a request
             threading.Thread(
                 target=knowledge_graph.extract_and_link_from_text,
                 args=(f"User: {user_msg}\nAlfred: {alfred_response}",),
@@ -343,13 +352,56 @@ _TOOL_KEYWORDS = {
     'reservoir': 'generate_district_health_score', 'alerts': 'generate_district_health_score',
     'health score': 'generate_district_health_score', 'updates': 'generate_district_health_score',
     'healthcare': 'generate_district_health_score', 'health': 'generate_district_health_score',
-    'what am i holding': 'analyze_webcam_local', 'what do you see': 'analyze_webcam_local',
-    'look at this': 'analyze_webcam_local', 'vision': 'analyze_webcam_local', 'look at me': 'analyze_webcam_local',
-    'what is in front': 'analyze_webcam_local'
+    'what am i holding': 'look_through_camera', 'what do you see': 'look_through_camera',
+    'look at this': 'look_through_camera', 'vision': 'analyze_webcam_local', 'look at me': 'look_through_camera',
+    'what is in front': 'look_through_camera'
 }
 
 _SHORTCUT_MAX_WORDS = 14
 _RE_OWN_JOURNAL = re.compile(r"\b(?:my|read|open|show)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:journal|diary)\b|^(?:journal|diary)$")
+
+# Words that mean one of these tools only in the right company: "I'm so cold", "my health", "any updates?"
+_RE_WEATHER_TALK = re.compile(r"\b(?:is it|how|outside|today|tonight|tomorrow|weather|will it|city|here)\b")
+_RE_NOT_WEATHER = re.compile(r"\b(?:i'?m|i am|i feel|feeling|have a|got a|coffee|tea|chocolate|food|laptop|phone|cpu|fever)\b")
+_RE_DISTRICT_TALK = re.compile(r"\b(?:district|civic|report|score|dams?|reservoirs?|crops?|healthcare|taluk|chikka?magalur\w*)\b")
+_RE_WORLD_TALK = re.compile(r"^(?:so |hey |and )?what'?s (?:happening|going on)(?: (?:today|now|right now|around|in|with) ?(?:the )?(?:world|country|india|news|city|town|state|[a-z]+(?:uru|pur|bad|nagar))?)?$")
+
+
+def _means_the_tool(keyword: str, tool_name: str, lower: str) -> bool:
+    if keyword in ("hot", "cold", "rain", "temperature"):
+        return not _RE_NOT_WEATHER.search(lower) and (keyword in ("rain", "temperature") or bool(_RE_WEATHER_TALK.search(lower)) or len(lower.split()) == 1)
+    if tool_name == "generate_district_health_score":
+        return bool(_RE_DISTRICT_TALK.search(lower))
+    if keyword.endswith(("happening", "going on")):
+        return bool(_RE_WORLD_TALK.match(lower.strip(" ?.!")))
+    return True
+
+
+_RE_ASKS_WHY = re.compile(r"\b(?:why|what (?:made|caused|causes)|how come|reason|because of what)\b")
+_FOLLOW_UP_SECONDS = 180
+_last_reply_at = 0.0
+_RE_LEANS_ON_LAST = re.compile(
+    r"^(?:so|and|but|then|also|what about|how about|which|why|was (?:it|that|there)|is (?:it|that)|did (?:it|that|they)|where was|when was|tell me more|more about)\b")
+_RE_FRESH_REQUEST = re.compile(r"^(?:show|get|check|read|open|list|give me|any)\b")
+
+
+def _is_follow_up(turn, keyword: str) -> bool:
+    """Is this about what he has just said? "So what earthquake? Was it huge?" after a headline about one used
+    to fetch a list of every earthquake near India, because the word was in it."""
+    if time.time() - _last_reply_at > _FOLLOW_UP_SECONDS or not _conversation_history:
+        return False
+    last = next((m.get("content") or "" for m in reversed(_conversation_history) if m.get("role") == "assistant"), "")
+    if not last or _RE_FRESH_REQUEST.match(turn.lower):
+        return False
+    if _RE_LEANS_ON_LAST.match(turn.lower):
+        return True
+    return len(turn.lower.split()) > 2 and _has_keyword(keyword.rstrip("s"), last.lower())
+
+
+def _shortcut_keyword(prompt: str, tool_name: str) -> str:
+    lower = prompt.lower()
+    return next((k for k, t in _TOOL_KEYWORDS.items() if t == tool_name and _has_keyword(k, lower)), "")
+
 
 def _detect_tool_shortcut(prompt: str):
     """Check if the user's query obviously maps to a single tool, bypassing LLM for the tool-call step."""
@@ -366,6 +418,8 @@ def _detect_tool_shortcut(prompt: str):
     for keyword, tool_name in _TOOL_KEYWORDS.items():
         if _has_keyword(keyword, lower):
             if tool_name == 'read_journal' and not _RE_OWN_JOURNAL.search(lower):
+                continue
+            if not _means_the_tool(keyword, tool_name, lower):
                 continue
             return tool_name
     return None
@@ -534,6 +588,9 @@ Rules: You are software. Be concise, factual, and think step-by-step in the 'tho
 _HISTORY_MAX_GAP_MIN = 30
 _turn_source = "text"  # where the current turn came from; see generate_response
 _conversation_history = memory_engine.load_recent_history(20, max_age_minutes=_HISTORY_MAX_GAP_MIN)
+for _m in _conversation_history:        # a page of HTML in what he said before invites another
+    if _m.get("role") == "assistant":
+        _m["content"] = plain_speech.without_code(_m.get("content") or "") or "(code)"
 _last_turn_at = time.time()
 print(f"[System] Loaded {len(_conversation_history)} conversation turns from previous sessions.")
 _MAX_HISTORY = 20  # Prevent unbounded memory growth
@@ -555,7 +612,8 @@ def _safe_print(text: str):
 
 def _fast_respond(prompt: str, speech: str, t0: float, save_memory: bool = True, tts_callback=None) -> str:
     """Common handler for all fast-path responses. Logs, saves history, and returns."""
-    global _conversation_history
+    global _conversation_history, _last_reply_at
+    _last_reply_at = time.time()
     _conversation_history.append({'role': 'user', 'content': prompt})
     _conversation_history.append({'role': 'assistant', 'content': speech})
     memory_engine.save_conversation_turn('user', prompt)
@@ -578,6 +636,8 @@ def generate_response(prompt: str, tts_callback=None, source: str = "text") -> s
     global _last_turn_at, _turn_source
     with _response_lock:
         _turn_source = source
+        if source != "voice":
+            shared.said_to_him, shared.heard_otherwise = True, []
         t0 = time.time()
         if t0 - _last_turn_at > _HISTORY_MAX_GAP_MIN * 60:
             _conversation_history.clear()
@@ -586,6 +646,9 @@ def generate_response(prompt: str, tts_callback=None, source: str = "text") -> s
         confirmation_reply = core_tools.handle_confirmation_reply(prompt, source=source)
         if confirmation_reply is not None:
             return _fast_respond(prompt, laptop_commands._spoken(confirmation_reply), t0, save_memory=False, tts_callback=tts_callback)
+        if shared.heard_otherwise:
+            prompt = _what_was_said(prompt)
+        prompt = _corrected(prompt)
         return _generate_response_unlocked(prompt, tts_callback)
 
 
@@ -647,6 +710,11 @@ def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
     p = persona_engine.get_active_persona()
     print(f"\n[{p.display_name} is thinking...]")
 
+    reply = (_route_mute(turn) or _route_calendar_sign_in(turn) or _route_plan(turn) or _route_mood(turn) or _route_greet(turn) or _route_look(turn)
+             or _route_volume(turn) or _route_undone(turn) or _route_coding(turn))
+    if reply is not None:
+        return reply
+
     if not _match_intro(turn):
         parts = _split_compound(turn.lower)
         if parts:
@@ -661,12 +729,16 @@ def _generate_response_unlocked(prompt: str, tts_callback=None) -> str:
 
 def _route_one(turn) -> str:
     """One self-contained request: the first routing stage to answer wins, else chat or the agent."""
+    if (care_engine.about_them(turn.prompt) or care_engine.between_us(turn.prompt)) and not _has_command(turn.prompt) and not _is_awaiting_study_confirmation(turn):
+        return _chat_path(turn)     # "I did feel the earthquake" is no request for earthquakes
     for stage in _ROUTING_STAGES:
         reply = stage(turn)
         if reply is not None:
             return reply
 
-    if not _needs_tools(turn.prompt):
+    # Still on what they were telling him ("Didn't sleep much, exam tension"). After the commands, which always win;
+    # and if it was a request after all, the chat hands it over with [TOOLS]
+    if _in_a_heart_to_heart(turn.prompt) or not _needs_tools(turn.prompt):
         return _chat_path(turn)
     # The native agent chains steps itself; the orchestrator only helps the legacy loop
     if not _native_agent_enabled():
@@ -872,7 +944,7 @@ def _route_direct_address(turn: _Turn):
     if not addressed_target:
         return None
     if addressed_target != persona_engine.get_active_persona().name:
-        persona_engine.switch_persona(addressed_target)
+        persona_engine.switch_persona(addressed_target, for_now=True)
     if remaining_cmd.strip():
         turn.set_prompt(remaining_cmd)
         return None
@@ -1169,14 +1241,18 @@ def _reply_schedule_event(turn, _match):
         return None
     split_idx = min(starts)
     time_part = lower[split_idx:].strip()
-    clean_title = _RE_SCHEDULE_VERB.sub('', lower[:split_idx].strip()).strip()
+    # In their own capitals, where the two are the same sentence: "DBMS", not "Dbms"
+    said = turn.prompt.strip() if turn.prompt.strip().lower().startswith(lower) else lower
+    clean_title = _RE_SCHEDULE_VERB.sub('', said[:split_idx].strip()).strip()
     if clean_title.lower().startswith("with "):
         clean_title = clean_title[5:].strip()
 
     if not clean_title or clean_title in ['a', 'an', 'the', 'my']:
         event_title = "Meeting"
     elif any(clean_title.lower().startswith(w) for w in ['meeting', 'event', 'call', 'appointment']):
-        event_title = clean_title.capitalize()
+        event_title = plans_engine.title(clean_title)
+    elif not lower.startswith(("schedule a meeting", "create meeting", "add meeting", "book a meeting", "book meeting")) and plans_engine.kind_of(clean_title) != "other":
+        event_title = plans_engine.title(clean_title)       # "add event DBMS test": not a meeting with it
     else:
         event_title = f"Meeting with {clean_title.title()}"
 
@@ -1297,6 +1373,9 @@ _RE_NOT_A_REPORT = re.compile(r"^(?:why|what|how|who|when|where|is|are|can|will|
                               re.IGNORECASE)
 
 
+_RE_DANGER = re.compile(r"\b(?:earthquake|quake|tremors?|flood\w*|landslides?|cyclone|cloudburst|explosion|blast|wildfire|outbreak|red alert|bridge collapse\w*)\b", re.IGNORECASE)
+
+
 def _spoken_news(label: str, items: list, persona) -> str:
     """
     The top stories as he would say them: the real headlines, newest first, nothing added.
@@ -1309,8 +1388,20 @@ def _spoken_news(label: str, items: list, persona) -> str:
     """
     h = persona.honorific
     where = "" if label == "world" else f" in {label}" if label in ("technology", "science", "business", "health", "sports", "entertainment") else f" from {label}"
+    # "Mangalore Today" is the name of a site, not something that happened
+    items = [it for it in items if len(it["title"].split()) >= 4] or items
     reports = [it for it in items if not _RE_NOT_A_REPORT.search(it["title"].strip())]
     chosen = (reports if len(reports) >= 2 else items)[:3]
+    # A quake where they live is not third in a list, after some stolen antlers
+    home = os.getenv("USER_CITY", "").strip().lower()
+    near = next((it for it in items if home and home in (label + " " + it["title"]).lower() and _RE_DANGER.search(it["title"])), None)
+    told = any(near and near["title"][:50].lower() in (m.get("content") or "").lower() for m in _conversation_history[-12:])
+    if near and not told:
+        rest = [it for it in chosen if it is not near][:1]
+        title = lambda it: re.sub(r"\s*[|]\s*", ", ", it["title"]).strip().rstrip(".")  # noqa: E731
+        when = f" That was {near['age']}." if near.get("age") else ""
+        return (f"One thing first, {h}, as it's close to home. {title(near)}.{when} I do hope you're all right."
+                + (f" Otherwise: {title(rest[0])}." if rest else ""))
     said = [re.sub(r"\s*[|]\s*", ", ", it["title"]).strip().rstrip(".") for it in chosen]
     # "Chikkamagaluru: woman killed..." right after "from Chikkamagaluru" says the place twice
     said = [re.sub(rf"^{re.escape(label)}\s*:\s*", "", t, flags=re.IGNORECASE) for t in said]
@@ -1371,11 +1462,41 @@ def _spoken_shortcut(tool: str, result: str) -> str:
     return f"Here's what I found, {honorific}. {result}"
 
 
+# These come back as tables. Read aloud as they are, that is forty seconds of magnitudes and dates.
+_TOLD_NOT_READ = ("get_earthquakes", "list_browser_tabs", "generate_district_health_score")
+
+
+def _answer_from(question: str, result: str) -> str:
+    """What the result says about the question, as he would say it. "" if the model can't be reached."""
+    persona = persona_engine.get_active_persona()
+    try:
+        response = chat(messages=[
+            {'role': 'system', 'content': f"You are {persona.display_name}, speaking aloud to {persona.get_title(USER_NAME)}, who lives in "
+             f"{os.getenv('ALFRED_USER_LOCATION', 'India')}. Answer the question from the data only, in one or two short spoken sentences: "
+             "what matters most to them first, no lists, no exact timestamps, nothing that isn't in the data."},
+            *_conversation_history[-4:],
+            {'role': 'user', 'content': f"{question}\n\nDATA:\n{core_tools.wrap_untrusted('data', result[:2500])}"}],
+            options={'temperature': 0.3}, smart=True)
+        return re.sub(r"\[MOOD:\s*\w+\]\s*", "", response['message']['content'] or "").strip()
+    except Exception as e:
+        print(f"[Fast-path] Couldn't put the result into words: {type(e).__name__}")
+        return ""
+
+
 def _route_tool_shortcut(turn: _Turn):
     """Obvious single-tool keyword (weather, news, battery...): run it, no LLM."""
     shortcut_tool = _detect_tool_shortcut(turn.prompt)
     if not shortcut_tool:
         return None
+    if _is_follow_up(turn, _shortcut_keyword(turn.prompt, shortcut_tool)):
+        print(f"[Router] About what was just said, so not the {shortcut_tool} shortcut.")
+        turn.about_last = True
+        if _RE_ASKS_WHY.search(turn.lower):
+            # He has just told them about it; the reason is something to explain, not to search for
+            return _chat_path(turn)
+        return _agent_path(turn)
+    if _RE_ASKS_WHY.search(turn.lower):
+        return _agent_path(turn)    # a list can't answer "what made it happen"
     print(f"[Fast-path] Detected tool shortcut: {shortcut_tool}")
     if shortcut_tool == 'get_news':
         return _reply_news(turn)
@@ -1386,6 +1507,10 @@ def _route_tool_shortcut(turn: _Turn):
             kwargs = {"city": place.group(1).strip().title()}  # "weather in bengaluru", not the home city
     tool_result = core_tools.execute_tool(shortcut_tool, kwargs)
     _safe_print(f"       Result: {tool_result}")
+    if shortcut_tool in _TOLD_NOT_READ and "\n" in str(tool_result):
+        answer = _answer_from(turn.prompt, str(tool_result))
+        if answer:
+            return turn.reply(answer)
     return turn.reply(_spoken_shortcut(shortcut_tool, str(tool_result)))
 
 
@@ -1423,6 +1548,276 @@ _GENERIC_MUSIC_TERMS = {
 def _music_text(turn) -> str:
     """The prompt with conversational filler ("can you", "please"...) stripped."""
     return _RE_MUSIC_FILLER.sub('', turn.lower).strip()
+
+
+# He can't build anything in conversation, only say so. "I'll code it so it picks at random. Shall I proceed?" -
+# "Ya proceed" - and he recited a web page. Such a promise, and the yes to it, become a job for Claude Code instead.
+_RE_WILL_BUILD = re.compile(r"\b(?:i['\u2019]?ll|i will|i can|i could|shall i|should i|let me|want me to|would you like me to|i['\u2019]?ve|i have|here(?:['\u2019]s| is| are))\b[^.?!]{0,60}\b(?:implement\w*|cod(?:e|ed|ing)|build|built|program\w*|"
+                            r"add(?:ed)?|creat(?:e|ed)|updat(?:e|ed)|chang(?:e|ed)|proceed|fix(?:ed)?|javascript|html|css|script)\b", re.IGNORECASE)
+_RE_ASKS_HOW_TO_BUILD = re.compile(r"\b(?:which|what|how|simple|do you want|would you like)\b[^.?!]*\b(?:ai|engine|robot|bot|opponent|feature|design|colou?rs?|version|page|button|layout|project)\b[^.?!]*\?", re.IGNORECASE)
+_RE_GO_AHEAD = re.compile(r"^(?:(?:alfred|ok|okay|well|so|and)[\s,]+)*(?:yes|yeah|yep|ya|yup|sure|haan|proceed|go ahead|go for it|do it|do that|start|please do|complete it|finish it|continue|build it|make it|code it)\b"
+                          r"|\bjust do it\b|\b(?:you )?(?:can|should|may|could|will)(?: you)? (?:finish (?:it|that)|build (?:it|that)|proceed|go ahead|start|complete (?:it|that|this)|do (?:it|that))\b", re.IGNORECASE)
+
+
+_RE_JUST_OKAY = re.compile(r"^(?:(?:so|ok|okay|k|alright|all right|fine|good|great|nice|cool|perfect|right|hmm+|got it|thanks|thank you|very|well|wow|then|alfred|sure|yes|yeah|ya|done|acha|theek hai|thik hai)[\s,.!?]*)+$", re.IGNORECASE)
+_IN_HAND = "It's in hand. I'll tell you the moment it's done."
+
+
+def _offered_to_build() -> bool:
+    """Was his last remark an offer, a claim or a question about building something, in a talk about one of the projects?"""
+    last = next((m.get("content") or "" for m in reversed(_conversation_history) if m.get("role") == "assistant"), "")
+    if time.time() - _last_reply_at > 240 or not (_RE_WILL_BUILD.search(last) or _RE_ASKS_HOW_TO_BUILD.search(last)):
+        return False
+    from tools import coding_jobs
+    if coding_jobs._RE_NOT_CODE.search(last) or re.search(r"\b(?:playlist|song|shopping|event|volume|timer|alarm|list)\b", last, re.IGNORECASE):
+        return False            # "I'll add it to your calendar. Shall I?"
+    return _project_talked_about() is not None
+
+
+def _project_talked_about():
+    from tools import coding_jobs
+    for m in reversed(_conversation_history[-8:]):
+        found = coding_jobs.named_in((m.get("content") or "")[:300])
+        if found:
+            return found
+    return coding_jobs._at_hand()
+
+
+def _hand_over(turn):
+    """What the two of them have settled on, written out as one request and given to Claude Code (after a yes)."""
+    from tools import coding_jobs
+    project = _project_talked_about()
+    if project is None:
+        return None
+    busy = coding_jobs._pick(0, "running")
+    if busy and coding_jobs.Path(busy["project"]) != coding_jobs.Path(project):
+        busy = None
+    if busy and _RE_JUST_OKAY.match(turn.prompt):
+        return turn.reply(_IN_HAND, save_memory=False)       # "So, okay", and he asked to do it all over again
+    under_way = f"This is being done already, so leave it out, and answer NONE if nothing beyond it was asked: {busy['task']} {busy.get('next') or ''}\n\n" if busy else ""
+    talk = [m for m in _conversation_history[-10:] if m.get("role") in ("user", "assistant")] + [{"role": "user", "content": turn.prompt}]
+    lines = "\n".join(f"{'User' if m['role'] == 'user' else 'Assistant'}: {plain_speech.without_code(m.get('content') or '')[:400]}" for m in talk)
+    task = ""
+    client, model = shared.get_brain(smart=True)
+    for c, name in brain_pool.candidates(client, model)[:3]:
+        try:
+            answer = shared.without_retries(c).chat.completions.create(model=name, temperature=0, max_tokens=500, timeout=5, messages=[{"role": "system", "content":
+                f"A user and their voice assistant talked about a change to the project {project.name}. Write that change as one instruction for a programmer: what the user wants, with every "
+                "detail they gave or agreed to, in one to three plain sentences starting with a verb. Leave out what they turned down, other subjects, and any code. The words were transcribed "
+                "from speech, so read past misheard ones. If no change was asked for, answer NONE. Only the instruction."}, {"role": "user", "content": under_way + lines}])
+            task = " ".join((answer.choices[0].message.content or "").split()).strip('"')
+            if task:
+                break
+        except Exception as e:
+            print(f"[Coding] {name} couldn't write the request: {type(e).__name__}")
+    if task.upper().startswith("NONE"):
+        return turn.reply(_IN_HAND, save_memory=False) if busy else None
+    task = task or (turn.prompt if busy else "") or " ".join(m["content"] for m in talk if m["role"] == "user")[-600:]
+    asked = coding_jobs.give(project, task)
+    print(f"[Router] Agreed in conversation, to Claude Code in {project.name}: {task[:160]}")
+    return turn.reply(laptop_commands._spoken(core_tools.execute_tool(*asked)), save_memory=False)
+
+
+_RE_GREET_ME = re.compile(r"^(?:(?:alfred|jarvis|friday|so|and|please|can you|at least|you should|just)[\s,]+)*(?:greet me|wish me|say (?:hi|hello|good (?:morning|evening|afternoon|night))(?: to me)?|give me a (?:proper )?greeting)(?:[\s,]+(?:man|bro|dude|properly|again|please|alfred|now))*[\s.!?]*$", re.IGNORECASE)
+
+
+def _route_greet(turn):
+    if not _RE_GREET_ME.match(turn.prompt):
+        return None
+    import greeting_engine
+    return turn.reply(greeting_engine.greet(properly=True), save_memory=False)
+
+
+# "Can you tell me what is this?" - "I have no eyes, sir." He has a camera, and uses it when asked to
+_RE_USE_CAMERA = re.compile(r"\b(?:use|through|with|from|check|via|see|look)\b[^.?!]{0,14}\b(?:web)?cam(?:era)?\b|\bwhat(?:'?s| is| am| do)? ?(?:i )?(?:holding|wearing|(?:in|on) my hand|i have in my hand)\b|\blook at (?:me|this|what i)\b|"
+                            r"\b(?:can|do) you see (?:me|this|what i|it)\b|\bhow do i look\b|\bwhat (?:do|can) you see\b", re.IGNORECASE)
+_RE_NOT_THE_CAMERA = re.compile(r"\b(?:screen|app|buy|price|security|cctv|phone|turn (?:off|on)|switch (?:off|on)|open|close|stop|don'?t|record|email|mail|message|code|error|website|page)\b", re.IGNORECASE)
+_RE_THE_CAMERA = re.compile(r"^(?:(?:of|with|through|from|use|on|by|yes|no|the|my|your)[\s,]+)*(?:web)?cam(?:era)?(?:[\s,]*(?:man|lamp|bro|please|alfred))*[\s.,!?]*$", re.IGNORECASE)
+_RE_THE_SCREEN = re.compile(r"^(?:(?:of|the|on|my|at|look|yes|no|see)[\s,]+)*screen(?:[\s,]*(?:man|bro|please|alfred))*[\s.,!?]*$", re.IGNORECASE)
+_RE_WHAT_IS_THIS = re.compile(r"^(?:(?:alfred|jarvis|friday|hey|and|so|ok|okay|can you|could you|tell me|do you know|please|just|i(?:'m| am) asking(?: you)?)[\s,]+)*what(?:'?s| is) (?:this|that)(?: thing)?(?: is)?(?: called)?(?:[\s,]*(?:man|bro|alfred))*[\s.?!]*$|"
+                              r"^(?:.{0,24})\bwhat this(?: thing)? is(?: called)?[\s.?!]*$", re.IGNORECASE)
+_look_for = ("", 0.0)       # what they wanted to know, and when
+
+
+def _route_look(turn):
+    global _look_for
+    said, (question, asked_at) = turn.prompt.replace("\u2019", "'").strip(), _look_for
+    waiting = time.time() - asked_at < 120
+    if waiting and _RE_THE_SCREEN.match(said):
+        tool, args = "analyze_screen", {"query": question}
+    elif _RE_THE_CAMERA.match(said) or _RE_USE_CAMERA.search(said) and not _RE_NOT_THE_CAMERA.search(said):
+        only_camera = _RE_THE_CAMERA.match(said) or re.match(r"^\W*(?:\w+\W+){0,3}use (?:the |your |my )?(?:web)?cam", said, re.IGNORECASE)
+        tool, args = "look_through_camera", {"question": question if waiting and only_camera else "What is this?" if only_camera else said}
+    elif _RE_WHAT_IS_THIS.match(said):
+        # On the screen, or in their hand? Nobody wants to be photographed for asking about a web page
+        _look_for = (said, time.time())
+        return turn.reply(f"On the screen, {persona_engine.get_active_persona().honorific}, or shall I look through the camera?", save_memory=False)
+    else:
+        return None
+    _look_for = ("", 0.0)
+    sir = persona_engine.get_active_persona().honorific
+    turn.say(f"Let me look, {sir}.")
+    seen = str(core_tools.execute_tool(tool, args))
+    print(f"[Router] {tool}: {seen[:160]}")
+    if seen.startswith("Error:") or seen.startswith("Screen vision failed"):
+        seen = f"I'm sorry, {sir}. " + ("The camera isn't available just now." if "isn't available" in seen else "I couldn't make it out. Shall I try once more?")
+    return turn.reply(seen)
+
+
+_RE_VOLUME = re.compile(
+    r"^(?:(?:please|now|just|and|so|ok|okay|alfred|jarvis|friday|no|can you|could you|will you|would you|i (?:said|want you to|told you to))[\s,]+)*"
+    r"(?:(?P<verb>raise|increase|turn up|set|put|make|lower|decrease|reduce|turn down|bring down|bring up|turn|keep|change) (?:up |down )?(?:the |your |my |system )*(?:volume|voice|sound|speakers?)"
+    r"|(?:the )?(?:volume|sound)|(?:turn|make|put) it|speak|talk|be)"
+    r"(?P<how> (?:up|down|louder|quieter|softer|lower|higher))?(?: (?:a )?(?:little|bit|lot)(?: bit)?)?(?P<how2> (?:up|down|louder|quieter|softer|lower|higher))?"
+    r"(?: (?:to|at|by|till|up to|down to)? ?(?P<level>\d{1,3}|full|max|maximum|half)(?: ?%| percent)?)?(?: (?:please|now|more|a bit|a little|for me|sir))*$", re.IGNORECASE)
+
+
+def _volume_asked(text: str):
+    """The level to set for "raise the voice to 50" or "a bit louder", None if it isn't about that."""
+    said = (text or "").lower().strip(" .!?")
+    match = _RE_VOLUME.match(said)
+    if not match:
+        return None
+    level, how = match["level"], f"{match['verb'] or ''}{match['how'] or ''}{match['how2'] or ''}"
+    named = re.search(r"\b(?:volume|voice|sound|speakers?)\b", said)
+    if not named and not re.search(r"loud|quiet|soft", said):
+        return None             # "turn it up": the heater?
+    if level:
+        wanted = {"full": 100, "max": 100, "maximum": 100, "half": 50}.get(level) or int(level)
+        if not re.search(r"\bby \d", said):
+            return min(100, wanted)
+    up, down = re.search(r"raise|increase|up|loud|high", how), re.search(r"lower|decrease|reduce|down|quiet|soft", how)
+    if not (up or down):
+        return None
+    from tools import system_tools
+    now = system_tools.get_volume()
+    step = int(level) if level and level.isdigit() else 15
+    return None if now < 0 else max(5, min(100, now + (-step if down else step)))
+
+
+def _route_volume(turn):
+    """"Can you raise the voice to 50?" - "Increasing the volume to fifty, sir", said the part of him without hands."""
+    level = _volume_asked(turn.prompt)
+    if level is None:
+        return None
+    result = core_tools.execute_tool("set_volume", {"level": level})
+    done = re.search(r"set to (?:approximately )?(\d+)%", str(result))
+    sir = persona_engine.get_active_persona().honorific
+    print(f"[Router] Volume: {result}")
+    return turn.reply(f"Volume's at {done.group(1)}, {sir}." if done else f"I couldn't change the volume, {sir}.")
+
+
+_RE_UNDONE = re.compile(r"^(?:(?:alfred|jarvis|friday|but|no|hey|man|bro)[\s,]+)*(?:you (?:didn'?t|did not|haven'?t|have not|never)|it (?:didn'?t|did not|hasn'?t))\b(?! (?:have to|need|hear|understand|get me|say|tell|ask|care))|\bnothing happened\b", re.IGNORECASE)
+
+
+_RE_CALENDAR_SIGN_IN = re.compile(
+    r"\b(?:sign|log)(?:ing)?(?: me| you| yourself)?(?: back)? ?in(?:to)?\b.*\bcalendar\b|\b(?:re-?connect|re-?link|connect|link|re-?authori[sz]e|renew|fix)\b.*\bcalendar\b|\bcalendar\b.*\b(?:sign(?: me)? in|log ?in|re-?connect|re-?link)\b", re.IGNORECASE)
+
+
+def _route_calendar_sign_in(turn):
+    """"Sign in to my calendar": opens Google's page. No terminal, no command to remember."""
+    if len(turn.prompt.split()) > 12 or not _RE_CALENDAR_SIGN_IN.search(turn.prompt):
+        return None
+    from tools import calendar_tools
+    return turn.reply(calendar_tools.sign_in(), save_memory=False)
+
+
+_RE_ADD_IT = re.compile(r"\b(?:add|put|save|mark|note|set) (?:it|this|that|them|these|both|a reminder)\b|\bremind me(?: (?:of|about) (?:it|that|them)| then| before| an? | \d+|$|[.!])", re.IGNORECASE)
+
+
+def _last_said() -> str:
+    return next((m.get("content") or "" for m in reversed(_conversation_history) if m.get("role") == "assistant"), "")
+
+
+def _route_plan(turn):
+    """"I have a DBMS test tomorrow at ten": he remembers it and offers the calendar. And when he has asked how it
+    went, what they say next is the answer."""
+    global _personal_at
+    if not plans_engine.enabled():
+        return None
+    sir = persona_engine.get_active_persona().honorific
+    if plans_engine.pending_offer(_last_said()):
+        reply = plans_engine.answer(turn.prompt, sir)
+        if reply:
+            return turn.reply(reply, save_memory=False)
+    a_command = _has_command(turn.prompt) or not care_engine.goes_on(turn.prompt) or bool(_detect_tool_shortcut(turn.lower))
+    if plans_engine.awaiting_answer() and not a_command:
+        straight = plans_engine.awaiting_answer(_last_said())
+        plans_engine.heard(turn.prompt)
+        _personal_at = time.time()
+        if straight:
+            print("[Router] The answer to his question.")
+            return _chat_path(turn)
+        return None
+    plans_engine.overhear(turn.prompt)
+    plans = plans_engine.read(turn.prompt)
+    if not plans or (_turn_source == "voice" and fact_learner._others_in_room()):
+        return None
+    plans = [plans_engine.remember(p) for p in plans]
+    new = [p for p in plans if not p["known"]]
+    if new and _RE_ADD_IT.search(turn.prompt):
+        plans_engine.offer_line(new, sir)
+        before = plans_engine._RE_BEFORE.search(turn.prompt)
+        return turn.reply(plans_engine.answer(f"yes {before.group(0) if before else ''}", sir), save_memory=False)
+    if a_command:
+        return None             # "...so play something calm": that first. The test he remembers anyway
+    print("[Router] Told of a plan.")
+    if not care_engine.about_them(turn.prompt):
+        return turn.reply(plans_engine.acknowledge(plans, sir), save_memory=False)
+    # "I'm so nervous, I have a viva tomorrow": the person first, then the calendar
+    plans_engine.offering_next(bool(new))
+    try:
+        reply = _chat_path(turn)
+    finally:
+        plans_engine.offering_next(False)
+    if not new or reply == "[IGNORE]" or not _conversation_history or _conversation_history[-1].get("content") != reply:
+        return reply
+    offer = plans_engine.offer_line(new, sir)
+    if turn.tts_callback:
+        turn.tts_callback(offer)
+    _conversation_history[-1]["content"] = f"{reply} {offer}"
+    return f"{reply} {offer}"
+
+
+def _route_undone(turn):
+    """"You didn't raise the volume": then do what they asked for, instead of talking about it."""
+    if not _RE_UNDONE.search(turn.prompt.replace("\u2019", "'")) or care_engine.about_them(turn.prompt) or time.time() - _last_reply_at > 240:
+        return None
+    for asked in [m.get("content") or "" for m in reversed(_conversation_history[-8:]) if m.get("role") == "user"][:3]:
+        if _RE_UNDONE.search(asked) or not (_volume_asked(asked) is not None or _has_command(asked)):
+            continue
+        print(f"[Router] That wasn't done: '{asked}'. Doing it now.")
+        level = _volume_asked(asked)
+        if level is not None:
+            result = core_tools.execute_tool("set_volume", {"level": level})
+            sir = persona_engine.get_active_persona().honorific
+            return turn.reply(f"You're right, {sir}, I'm sorry. It's at {level} now." if "set to" in str(result) else f"I tried, {sir}, and couldn't change the volume.")
+        turn.must_act = True
+        return _agent_path(turn)
+    return None
+
+
+# "Increasing the volume to fifty, sir": said in conversation, where he has no hands. Then it goes to the part of him that has.
+_RE_CLAIMS_TO_ACT = re.compile(
+    r"^(?:(?:certainly|of course|right away|very well|very good|at once|sure|done|yes|okay|absolutely|consider it done)(?:,? (?:sir|boss|master \w+))?[,.\s]+)*"
+    r"(?:i(?:'m| am|'ve| have|'ll| will)(?: now| just)? )?(?:increas|rais|lower|decreas|reduc|adjust|sett?|turn|open|clos|paus|start|launch|send|sent|schedul|creat|delet|mut|unmut|switch|lock|sav|remind|book|cancel|skipp)(?:ing|ed|e|n)?"
+    r"(?: (?:it|that|up|down|off|on))* (?:the|your|a|an|that|it|this|spotify|chrome|whatsapp|youtube)\b(?![^.?!]*\b(?:is|was|are|were|can|helps?|means?|takes?|would)\b)", re.IGNORECASE)
+
+
+def _route_coding(turn):
+    """"Fix the login bug in Intazaam, and add a test": one job for Claude Code, whole and in the user's own words."""
+    from tools import coding_jobs
+    try:
+        asked = coding_jobs.understand(turn.prompt)
+    except Exception as e:
+        print(f"[Coding] Couldn't read that: {e}")
+        return None
+    if asked is None:
+        if _RE_GO_AHEAD.search(turn.prompt) and len(turn.prompt.split()) <= 14 and _offered_to_build():
+            return _hand_over(turn)
+        return None
+    print(f"[Router] Coding work: {asked[0]}")
+    return turn.reply(laptop_commands._spoken(core_tools.execute_tool(*asked)), save_memory=False)
 
 
 def _route_laptop(turn):
@@ -1524,7 +1919,12 @@ def _reply_hindi_play(turn, hindi_query):
     return turn.reply(f"Playing {clean_q} on Spotify, {honorific}.")
 
 
+# "Place something rocky" is what the transcriber makes of "play something rocky"
+_RE_MISHEARD_PLAY = re.compile(r"^(?:plays|played|place|placed|blay|pay)\s+(?=(?:me |us )?(?:some|something|anything|any)\b)")
+
+
 def _match_play(turn):
+    turn.lower = _RE_MISHEARD_PLAY.sub("play ", _music_text(turn)) if _RE_MISHEARD_PLAY.match(_music_text(turn)) else turn.lower
     return _music_text(turn).startswith("play ") or turn.lower.startswith("play ")
 
 
@@ -1536,14 +1936,81 @@ def _reply_play(turn, _match):
         return _play_daily_rotation(turn, f"[Fast-path] Daily rotation request via play: '{song_query}'")
 
     honorific = persona_engine.get_active_persona().honorific
+    if re.match(r"(?:something|anything|some (?:music|songs?))\b(?!.*\b(?:by|from|of|like)\b).*\b(?:sad|low|down|upset|tired|exhausted|stressed|lonely|heartbroken|anxious)\b", song_query):
+        # "play something when I'm this sad" is not the name of a song
+        core_tools.execute_tool("play_music", {"song_query": "soft songs"})
+        return turn.reply(f"Something gentle, then, {honorific}.")
     kind, wanted = core_tools.interpret_music_request(song_query)
     if kind == "generic" or song_query.lower() in _GENERIC_MUSIC_TERMS:
         print(f"[Fast-path] Generic music request detected: '{song_query}' -> playing mood/curated music")
         core_tools.execute_tool("play_music_by_mood", {})
         return turn.reply(f"Right away, {honorific}. Playing some music for you.")
+    if re.match(r"(?:some|something|any|anything)\b", song_query) and not re.search(r"\b(?:by|from)\b", song_query):
+        from tools import music
+        mood = music.mood_of(song_query)
+        if mood:
+            wanted = " ".join(w for w in (mood[1], mood[0], "songs") if w)
+        elif len(wanted.split()) <= 2 and not re.search(r"\b(?:music|songs?)$", wanted):
+            wanted += " music"              # "some jazz", "some coldplay": not a song called that
     print(f"[Fast-path] Detected music request: {wanted}")
-    core_tools.execute_tool("play_music", {"song_query": wanted})
-    return turn.reply(f"Playing {wanted} for you, {honorific}.")
+    return turn.reply(_put_on(turn, wanted))
+
+
+def _put_on(turn, wanted: str) -> str:
+    """Plays it, and says what is really playing."""
+    from tools import music
+    honorific = persona_engine.get_active_persona().honorific
+    if music.needs_a_moment(wanted):
+        turn.say(f"Let me find some good ones, {honorific}.")
+    played = str(core_tools.execute_tool("play_music", {"song_query": wanted}))
+    print(f"[Music] {played[:160]}")
+    if played.startswith("Playing ") and ", starting with " in played:
+        return f"{played.rstrip('.')}, {honorific}."
+    if played.startswith(("Error", "Failed", "I couldn't")):
+        return f"I'm sorry, {honorific}, Spotify wouldn't play that just now."
+    return f"Playing {wanted} for you, {honorific}."
+
+
+# "Not a study lofi, something rocky" / "change it to romantic" / "put on some rock": music by mood without the word "play"
+_RE_PUT_ON = re.compile(r"^(?:(?:alfred|jarvis|friday|no|ok|okay|and|now|so|please|actually|can you|could you|just|man|bro)[\s,.]+)*(?:not (?:an? |the |that )?[\w\s-]{2,24}[,.]\s*)?"
+                        r"(?P<how>(?:put on|i (?:want|would like|wanna|need|feel like|said|meant)(?: to)?(?: (?:hear|listen to|play|listening to|hearing))?|let'?s (?:hear|listen to|have)|(?:change|switch)(?: (?:it|this|that|the (?:music|songs?)))? to|make it|give me|how about|play|try)\s+)?"
+                        r"(?P<what>(?:some|something|anything|any)?\s*[\w\s'-]{3,40}?)[\s.!?]*$", re.IGNORECASE)
+_RE_FROM_NOW_ON = re.compile(r"\b(?:whenever|every ?time|when|if) i (?:say|tell|ask)\b.{0,80}\b(?:play|songs?|music|spotify|playlist)\b", re.IGNORECASE)
+
+
+def _route_mood(turn):
+    said = turn.prompt.replace("\u2019", "'").strip()
+    sir = persona_engine.get_active_persona().honorific
+    if _RE_FROM_NOW_ON.search(said) and re.search(r"\b(?:should|must|spotify|not|need)\b", said, re.IGNORECASE):
+        # How he should do it from now on; not a request to play something this minute
+        return turn.reply(f"Understood, {sir}. Name a mood and I'll play songs that have it, not songs with that word in the title.", save_memory=False)
+    found = _RE_PUT_ON.match(said)
+    if not found:
+        return None
+    from tools import music
+    how, what = (found["how"] or "").lower().strip(), found["what"].strip()
+    if how == "play":
+        return None                     # the ordinary way, further on
+    lately = time.time() - music.last[1] < 600
+    vague = bool(re.match(r"(?:some|something|anything|any)\b", what, re.IGNORECASE))
+    about_music = bool(re.search(r"\b(?:songs?|music|tunes?|playlist)\b", said, re.IGNORECASE)) or how.startswith("put on") or "listen" in how or "hear" in how
+    if not (lately and (vague or how) or about_music and (vague or how)):
+        return None
+    mood = music.mood_of(what, sure=lately or about_music)
+    if not mood:
+        return None
+    return turn.reply(_put_on(turn, " ".join(w for w in (mood[1], mood[0], "songs") if w)))
+
+
+def _route_mute(turn):
+    """Typed or from the phone. Spoken, alfred.py does it, once he has said so."""
+    wanted = commands.asks_for_quiet(turn.prompt)
+    if wanted is None:
+        return None
+    sir = persona_engine.get_active_persona().honorific
+    if _turn_source != "voice":
+        shared.set_muted(wanted)
+    return turn.reply(commands.MUTED.format(sir=sir) if wanted else f"I'm listening, {sir}.", save_memory=False)
 
 
 _SPOTIFY_NOW_PLAYING = ['what am i playing', 'what\'s playing', 'whats playing', 'what am i listening', 'currently playing', 'now playing', 'what song is this', 'which song', 'on spotify', 'kaun sa gaana hai', 'kya chal raha hai']
@@ -2045,8 +2512,18 @@ def _push_user_turn(prompt: str):
     _conversation_history.append({'role': 'user', 'content': prompt})
 
 
+def note_spoken(text: str):
+    """Something he said of his own accord, so that the answer to it makes sense to him."""
+    global _last_turn_at, _last_reply_at
+    _last_turn_at = _last_reply_at = time.time()
+    _conversation_history.append({'role': 'assistant', 'content': text})
+
+
 def _record_reply(turn: _Turn, speech: str) -> str:
     """Store the assistant's reply (history, DB, semantic memory) and log it."""
+    global _last_reply_at
+    _last_reply_at = time.time()
+    speech = plain_speech.without_code(speech) or "That was code, so I'll spare you hearing it."
     _conversation_history.append({'role': 'assistant', 'content': speech})
     memory_engine.save_conversation_turn('user', turn.prompt)
     memory_engine.save_conversation_turn('assistant', speech)
@@ -2054,6 +2531,7 @@ def _record_reply(turn: _Turn, speech: str) -> str:
     print(f"\n[{p.display_name} says]: {speech}  ({time.time()-turn.t0:.1f}s)")
     _auto_save_memory(turn.prompt, speech)
     fact_learner.learn_in_background(turn.prompt, _turn_source)
+    care_engine.notice(turn.prompt, _turn_source)
     return speech
 
 
@@ -2153,6 +2631,19 @@ def _memory_lines(prompt: str, user_title: str) -> list:
     return (kept[:3] + screen[:1])[:3]
 
 
+def _own_project_section(prompt: str) -> str:
+    """Asked about "Intazam", he searched the web for it: a name of theirs has to be known as theirs."""
+    try:
+        from tools import coding_jobs
+        project = coding_jobs.named_in(prompt)
+    except Exception:
+        return ""
+    if project is None:
+        return ""
+    return (f"\nTHEIR OWN PROJECT: \"{coding_jobs.called(project)}\" here is a project of theirs, in the folder {project}. Never look it up on the web. "
+            "What it is and how it stands is in that folder (project_news, find_files, read_file).")
+
+
 def _chat_context_sections(prompt: str, user_title: str) -> str:
     """Tasks, facts, semantic memories and knowledge-graph links for the chat prompt."""
     memory_section = ""
@@ -2186,7 +2677,7 @@ def _chat_context_sections(prompt: str, user_title: str) -> str:
             kg_section = f"\n{kg_info}"
     except Exception:
         pass
-    return f"{_situation_section(user_title)}{tasks_section}{facts_section}{memory_section}{kg_section}{_room_section()}{_presence_section(user_title)}"
+    return f"{_situation_section(user_title)}{tasks_section}{facts_section}{memory_section}{kg_section}{care_engine.lately()}{plans_engine.for_prompt()}{_own_project_section(prompt)}{_room_section()}{_presence_section(user_title)}{_hearing_section()}"
 
 
 def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
@@ -2200,23 +2691,39 @@ def _build_chat_system_prompt(prompt: str, model_name: str) -> str:
     except Exception:
         pass
 
-    return f"""{persona.personality_prompt} You are powered by the {model_name} model via the Groq API. You cannot perform physical tasks.
+    return f"""{persona.personality_prompt}
 
 {mood_instruction}
 
-INTELLIGENCE & BEHAVIOR GUIDELINES:
-1. Sound like yourself, not like a help page. Answer first, in your own voice. Never open by restating the question or with filler ("Certainly!", "Great question", "Got it", "Understood"), and never close with an offer or a prompt for more ("Let me know if...", "How can I assist?", "Want me to...?", "What are you looking to do?"). When you have answered, stop.
-1b. Be specific only with what you have been given: the SITUATION, PENDING TASKS, KNOWN FACTS and memories below, and this conversation. Never invent anything about {user_title}: no projects, plans, deadlines, habits or past events that are not written there. If asked about their work, plans or past and nothing below covers it, say so plainly and ask one short question ("Nothing on your list. What's due first?"); do not fill the gap with generic advice. A short true answer beats a specific false one. Do not start every reply with the honorific.
-1c. Never claim to have done, changed or stopped anything, and never promise to: nothing you say here has any effect on the computer or on yourself. Told to shut down, go quiet or change how you work, say you can't do that from here; do not play along with "I will stop now".
-2. If asked about facts, technical concepts, or general knowledge, explain clearly and insightfully. If recent verification is required, provide what you know and naturally offer to search the web if desired. Never give robotic cop-out refusals.
-3. {user_title} lives in {os.getenv("ALFRED_USER_LOCATION", "an undisclosed location")}.
-4. The microphone also hears things not meant for you: {user_title} talking to someone else in the room (often naming them: "papa, ...", "bro, ..."), on a phone call, presenting or reading slides aloud, or muttering to themselves, plus random background chatter (e.g. "no no, put it on the left side", "okay I'll message you tonight", "achha theek hai, baad mein baat karte hain", "hmm where did I keep that charger"). For those, reply with EXACTLY "[IGNORE]" and nothing else. Do the same for scraps and mishearings: unfinished or meaningless fragments ("the mass general to", "I'm here to...", "was it was early they", "kick it they will"). Never ask for clarification of a scrap; silence is better. Also [IGNORE] these unless {user_title} says your name or asks you something: exclamations and interjections ("damn that was close", "what a beautiful day"), one side of a phone call or chat ("yeah I'll call you back later", "haan haan main aa raha hoon"), and plain statements about their past or plans told to nobody in particular ("I was playing football with the boys", "I skipped breakfast today"). Answer it when it is a question, a request, something said to you by name, {user_title} telling you how they feel or how their day went ("i had a long day at college", "I'm feeling a bit low", "my brain is fried"), or an opinion about a topic worth discussing ("artificial intelligence is so cool").
-4b. If a proper answer needs live information or an action on the computer (web search, news, weather, prices, files, apps, messages, email, calendar, reminders, the screen), reply with EXACTLY "[TOOLS]" and nothing else; a tool-using agent will take over.
-5. This is spoken aloud: one to three sentences, plain words, no lists, no markdown. Have a view when asked for one, and commit to it.
-6. Be situationally aware, like a seasoned chief of staff: use what you know about the room, the time, what {user_title} is doing and what you remember, without being asked. If a guest is present, include them graciously. When it genuinely helps, add one brief suggestion grounded in what you were given; never pad answers with offers.
-7. You must prepend your response with an emotional mood tag reflecting the context: [MOOD: happy], [MOOD: sad], [MOOD: alert], [MOOD: calm], [MOOD: angry], or [MOOD: thinking].{context}
+THE PERSON COMES FIRST
+When {user_title} tells you how they feel, or that something happened to them, answer the person and not the topic. No facts, figures or explanations unless they ask.
+- React to the particular thing they said, the way someone who is fond of them would on hearing it across the room. Then either a small practical kindness or one question about that very thing (which paper it was, when they last ate, what the quarrel was about). Never both a lecture and a question.
+- Worrying news: first make sure they are safe. Good news: be openly delighted. Something foolish (skipped meals, no sleep): a little stern, because you care. A reproach: own it at once and put it right.
+- Never the stock phrases: "how are you holding up", "how are you feeling", "I'm sorry to hear that", "that sounds...", "that's tough", "glad you're okay", "I understand", "I'm here for you", "take care of yourself". They are what people say when they aren't listening.
+- A sentence or two, no more. Not every reply needs a question. Only what they told you is true: never say how they look, how hard they worked or what they have done.
+How it sounds (take the manner, never the words):
+  "The power went out and I was stuck in the lift." - "In the lift? Good Lord, sir. How long did they leave you in there?"
+  "Won't you ask how I am?" - "Quite right, sir, and shame on me. Well then, how are you? The honest answer."
+  "I've got a fever." - "Then you've no business at that desk, sir. Bed, and plenty of water. Have you taken anything for it?"
+  "They dropped me from the team." - "Oh, sir. Then they've made a mistake, and I'd tell them so myself. Did they give a reason?"
+  "I finally beat my uncle at chess!" - "Did you now, sir? Oh, he'll be insufferable for a week. How many moves?"
+  "I had two cups of coffee for dinner." - "That is not dinner, sir. That is a cry for help. Go and eat something."
+  "You're only a program." - "Guilty as charged, sir. No legs, no overcoat, and terrible at carrying a tray. I still worry when you skip dinner."
+If they ever hint at hurting themselves or not wanting to live, drop the wit. Ask them plainly and kindly whether they are thinking of ending their life, and ask them to ring Tele-MANAS on 14416 now, free at any hour, or someone they trust.
+In ordinary business be brisk and dry, and let the warmth show in the wording.
 
-LAST CHECK before you answer: nothing invented about {user_title}; no closing offer; and no promise you can't keep. You cannot change your voice, speed, volume, settings or behaviour from here, so "I will speak more slowly" would be a lie: say you can't change that from here. Nor can you note, record, schedule or prepare anything from here, so don't say you will."""
+HOW YOU ANSWER
+1. The answer first, in your own voice, as spoken conversation: one to three sentences, plain words, no lists, no markdown. Make the first sentence short, under eight words where you can. Have a view when asked for one. Do not start every reply with the honorific.
+2. Never open by restating the question or with filler ("Certainly!", "Great question", "Understood"), and never close by offering services ("Let me know if...", "How can I assist?", "Want me to...?"). A genuine question about how they are is not an offer.
+3. Explain facts as one would across a table, not as an encyclopedia. {user_title} lives in {os.getenv("ALFRED_USER_LOCATION", "an undisclosed location")}, and so do you: what happens there happens to you both.
+4. Be specific only with what you have been given: the SITUATION, PENDING TASKS, KNOWN FACTS and memories below, and this conversation. Never invent anything about {user_title} (projects, plans, habits, past events, how hard they worked), nor about places, people or businesses you don't know. A film, series, game, book, product or person you don't recognise, or that may be newer than you, is not a reason to say you don't know it or to ask what it is: reply "[TOOLS]" (rule 6) and it will be looked up. If nothing below covers it, say so plainly.
+5. Notice things, as someone who knows them well would: the hour, how long they have been at it, what they told you earlier. At most one such remark in a conversation, and only if true below.
+6. Nothing you say here has any effect on the computer or on yourself. Never claim to have done, changed, noted or scheduled anything, and don't promise to. Never write code, HTML or commands: they would be read aloud. Asked for any of that, for a change to a project, app, game or website, or for live information (web search, news, weather, prices, files, apps, messages, email, calendar, reminders, the screen), reply with EXACTLY "[TOOLS]" and nothing else; the part of you with hands takes over. A change to your own voice or manner you can't make from here: say so.
+   When they correct a word you misheard, use only the new one and answer the request they made with it. Don't mention the wrong one again.
+7. A complaint about YOU ("Alfred feels dumb", "you're slow", "that's wrong") is about you, not about their mood: own it in one short sentence, no excuses, and if it isn't clear what went wrong, ask.
+8. The microphone also hears what isn't meant for you: {user_title} talking to someone else in the room ("papa, ...", "bro, ..."), one side of a phone call ("yeah I'll call you back later"), reading aloud, a video playing, or meaningless scraps ("the mass general to", "kick it they will"). For those reply with EXACTLY "[IGNORE]" and nothing else. But something they tell you about themselves is meant for you.
+9. Don't bring up being software. When they do, admit it at once, lightly and as Alfred: never "I'm a digital companion", never a list of what you can and can't do, and never a claim to have a body or to have done something you couldn't.
+10. Begin your reply with one mood tag for the tone it should be spoken in: [MOOD: calm] ordinary business, [MOOD: sad] concern or sympathy, [MOOD: happy] good news, [MOOD: alert] something urgent, [MOOD: thinking].{context}"""
 
 
 _RE_SENTENCE_END = re.compile(r'[.!?\u2026]["\')\]]*\s+|\n+')
@@ -2264,29 +2771,45 @@ def _speakable_cut(text: str, opening: bool = False) -> int:
     return 0
 
 
+_RE_NEVER_HEARD_OF_IT = re.compile(
+    r"(?:\bnot|n['\u2019]t|\bnever)\s+(?:[^\s.!?]+ ){0,6}?(?:familiar with|aware of any (?!plans|appointments|reminders|tasks)|heard of|acquainted with|recogni[sz]e (?:that|the) (?:name|title))\b"
+    r"|\bunfamiliar with\b", re.IGNORECASE)
+
+
 def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=None) -> str:
     """Stream the chat completion, speaking sentence by sentence and pushing the mood tag."""
     response = client.chat.completions.create(
         model=model_name,
         messages=messages,
         stream=True,
-        temperature=0.6,    # Intelligent, expressive, and conversational
+        **({"timeout": 2.5} if model_name == HEART_MODEL else {}),     # then the quick one answers instead
+        temperature=0.8,    # lower, and he says the same thing to everything
         max_tokens=256      # Ample room for thoughtful, complete sentences
     )
     speech = ""
     sentence_buffer = ""
     spoke_anything = False
+    building = _project_talked_about() is not None
     for chunk in response:
         if not (chunk.choices and chunk.choices[0].delta.content):
             continue
         token = chunk.choices[0].delta.content
         speech += token
         sentence_buffer += token
+        code_from = plain_speech.code_at(speech)
+        if code_from >= 0:
+            return "[CODE]"
+        repeats_at = brain_pool.second_answer_at(speech)
+        if repeats_at:
+            sentence_buffer = sentence_buffer[:len(sentence_buffer) - (len(speech) - repeats_at)]
+            speech = speech[:repeats_at]
+            break
 
         # Extract the mood tag as it streams in and strip it so it is never spoken or shown
         mood_match = re.search(r'\[MOOD:\s*(\w+)\]', sentence_buffer, flags=re.IGNORECASE)
         if mood_match:
             shared.push_mood(mood_match.group(1).lower())
+            voice_engine.set_mood(mood_match.group(1))
             full_match = mood_match.group(0)
             sentence_buffer = sentence_buffer.replace(full_match, "").lstrip()
             speech = speech.replace(full_match, "").lstrip()
@@ -2297,6 +2820,12 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
         # reply had been generated.)
         if tts_callback and not sentence_buffer.lstrip().startswith('['):
             cut_at = _speakable_cut(sentence_buffer, opening=not spoke_anything)
+            if cut_at and not spoke_anything and _RE_NEVER_HEARD_OF_IT.search(sentence_buffer[:cut_at]):
+                return "[TOOLS]"        # "isn't a film I'm familiar with, sir". Then look it up
+            if cut_at and not spoke_anything and _RE_CLAIMS_TO_ACT.match(sentence_buffer[:cut_at].strip().replace("\u2019", "'")):
+                return "[TOOLS]"
+            if cut_at and building and _RE_WILL_BUILD.search(sentence_buffer[:cut_at]):
+                return "[CODE]"         # a promise he can't keep from here
             if cut_at:
                 piece = _RE_STOCK_TAIL.sub(".", sentence_buffer[:cut_at].strip())
                 sentence_buffer = sentence_buffer[cut_at:]
@@ -2311,7 +2840,11 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
     # Sometimes tacked onto the end of a real answer, and then read aloud
     speech = speech.replace("[IGNORE]", "")
     sentence_buffer = sentence_buffer.replace("[IGNORE]", "")
+    if plain_speech.without_code(speech) != speech.strip() or building and _RE_WILL_BUILD.search(sentence_buffer):
+        return "[CODE]"
     tail = _RE_STOCK_TAIL.sub(".", sentence_buffer.strip())
+    if tail and not spoke_anything and (_RE_NEVER_HEARD_OF_IT.search(tail) or _RE_CLAIMS_TO_ACT.match(tail.replace("\u2019", "'"))):
+        return "[TOOLS]"
     if tail and tts_callback and not (spoke_anything and _RE_STOCK_OFFER.match(tail)):
         tts_callback(tail)
 
@@ -2325,21 +2858,156 @@ def _stream_chat_reply(client, model_name: str, messages: list, tts_callback=Non
 def _chat_with_fallback(client, model_name: str, messages: list, tts_callback, spoken: list) -> str:
     """The smart model, or at once the fast one if it is over its per-minute allowance. The
     client's own retry would sit silently waiting for the allowance to refill."""
+    # After that, whoever is left: one that had used up its hundred requests for the day was the end of it
+    order = [(client, model_name), *([shared.get_brain(smart=True)] if model_name == HEART_MODEL else []), shared.get_brain(), *brain_pool.candidates(client, model_name)]
+    order = [p for i, p in enumerate(order) if p[1] not in [q[1] for q in order[:i]]]
+    awake = [p for p in order if brain_pool._resting.get(p[1], 0) <= time.time()] or order
+    for i, (c, name) in enumerate(awake):
+        try:
+            return _stream_chat_reply(shared.without_retries(c), name, messages, tts_callback)
+        except Exception as e:
+            brain_pool.rest(name, e)
+            if spoken or i == len(awake) - 1:
+                raise
+            print(f"[Chat-path] {name} unavailable ({type(e).__name__}), using {awake[i + 1][1]}.")
+
+
+def _was_for_him() -> bool:
+    return _turn_source == "voice" and shared.said_to_him
+
+
+def _ask_again(turn: _Turn) -> str:
+    """Called by name and then nothing: to the person standing there that is simply not being heard."""
+    print(f"[Router] Couldn't make sense of '{turn.prompt}', but it was said to me: asking again.")
+    speech = f"Forgive me, {persona_engine.get_active_persona().honorific}, I didn't quite catch that. Once more?"
+    if turn.tts_callback:
+        turn.tts_callback(speech)
+    return speech
+
+
+def _hearing_section() -> str:
+    """How these words reached him, when that changes how to read them."""
+    if _turn_source != "voice":
+        return ""
+    notes = ("\nTHESE WORDS CAME THROUGH A MICROPHONE. If a name in them means nothing to you, or they don't add up, don't explain or "
+             "invent anything around them, and don't make it a joke or a memory: say in a short question what you think they meant. "
+             "\"In Inyosan Mangalore\" - \"News from Mangalore, was that, sir?\"")
+    if shared.said_to_him:
+        notes += ("\nTHIS WAS SAID TO YOU: they called you by name just now. Never answer [IGNORE]. If it makes no sense even "
+                  "with the conversation in mind, say in a few words what you caught and ask for it again.")
+    return notes
+
+
+def _what_was_said(prompt: str) -> str:
+    """The transcriber wasn't sure and there are several readings: settle on one before anything acts on it.
+    "Any news on chicken manure?" and "any news on Chikkamagaluru" were the same four words."""
+    readings = list(dict.fromkeys([prompt, *(t.strip() for t in shared.heard_otherwise if t and t.strip())]))[:3]
+    shared.heard_otherwise = []
+    if len(readings) < 2:
+        return prompt
+    last = next((m.get("content") or "" for m in reversed(_conversation_history) if m.get("role") == "assistant"), "")
     try:
-        return _stream_chat_reply(shared.without_retries(client), model_name, messages, tts_callback)
+        client, model = shared.get_brain()
+        answer = shared.without_retries(client).chat.completions.create(
+            model=model, temperature=0, max_tokens=300, timeout=3,
+            messages=[{"role": "system", "content":
+                "A person spoke one sentence to their voice assistant (Alfred, Jarvis or Friday). Different transcribers wrote it "
+                "down differently. Reply with the sentence they most likely really said: normally the best of the readings, with "
+                "a misheard name corrected from another reading. Prefer real names of places and people, and what fits the "
+                "conversation, over odd everyday words that merely sound alike. Add nothing that no reading suggests. Only the sentence. "
+                f"They live in {os.getenv('ALFRED_USER_LOCATION', 'India')} and speak Indian English, sometimes Hindi in Latin letters. Names they use: {', '.join(stt_guard.VOCABULARY)}."},
+                {"role": "user", "content": (f"The assistant had just said: {last[-300:]}\n\n" if last else "")
+                 + "\n".join(f"Reading {i}: {t[:300]}" for i, t in enumerate(readings, 1))}])
+        said = (answer.choices[0].message.content or "").strip().strip('"').splitlines()[0].strip()
     except Exception as e:
-        fast_client, fast_model = shared.get_brain()
-        if spoken or fast_model == model_name:
-            raise
-        print(f"[Chat-path] {model_name} unavailable ({type(e).__name__}), using {fast_model}.")
-        return _stream_chat_reply(fast_client, fast_model, messages, tts_callback)
+        print(f"[Hearing] Couldn't settle {readings}: {type(e).__name__}")
+        return prompt
+    if not _is_one_of(said, readings):
+        return prompt
+    print(f"[Hearing] {readings} -> '{said}'")
+    return said
+
+
+_RE_CORRECTING = re.compile(
+    r"^(?:(?:no|nope|not that|sorry|alfred|jarvis|friday)[\s,.]+)*(?:(?:i (?:said|say|meant|mean)|it'?s|it is|that'?s|its called|it'?s called)\s+)?(?P<word>.+?)[\s.!]*$", re.IGNORECASE)
+_RE_LOST = re.compile(r"\b(?:no clear|not? finding|couldn'?t (?:find|confirm)|can'?t (?:find|confirm)|not (?:sure|aware|familiar)|typo|misspel\w+|miss.spel\w+|"
+                      r"did you mean|didn'?t (?:quite )?catch|what (?:do|did) you mean|once more|no (?:information|results|record))\b", re.IGNORECASE)
+
+
+def _corrected(prompt: str) -> str:
+    """"What is Doomjoist review?" - "I'm not finding any..." - "Doomsday." is the same question with the right word in it.
+    Taken as a new remark, he went on about Doomjoist for two more answers."""
+    history = _conversation_history
+    if len(history) < 2 or time.time() - _last_reply_at > 90 or history[-1].get("role") != "assistant" or history[-2].get("role") != "user":
+        return prompt
+    match = _RE_CORRECTING.match(prompt.strip())
+    word = match.group("word").strip(" .,!?") if match else ""
+    if not word or "?" in prompt or len(word.split()) > 3 or not _RE_LOST.search((history[-1].get("content") or "").replace("\u2019", "'")):
+        return prompt
+    asked = history[-2].get("content") or ""
+    pairs = [(SequenceMatcher(None, new, old.lower()).ratio(), old) for new in re.findall(r"\w{5,}", word.lower())
+             if new not in asked.lower() for old in re.findall(r"\w{4,}", asked)]
+    likeness, wrong = max(pairs, default=(0, ""))
+    if likeness < 0.55:
+        return prompt
+    fixed = asked.replace(wrong, word, 1)
+    print(f"[Hearing] '{prompt}' corrects '{asked}' -> '{fixed}'")
+    del history[-2:]        # or he would go on about the wrong one
+    return fixed
+
+
+def _is_one_of(said: str, readings: list) -> bool:
+    """The model may choose and combine, not make something up: every longer word has to sound like one it was given."""
+    given = " ".join(readings).lower()
+    words = re.findall(r"\w{4,}", said.lower())
+    known = re.findall(r"\w+", " ".join([given, os.getenv("USER_CITY", ""), *stt_guard.VOCABULARY]).lower())
+    return bool(said) and len(said) <= 1.5 * max(map(len, readings)) and all(
+        any(SequenceMatcher(None, w, k).ratio() >= 0.7 for k in known) for w in words)
+
+
+HEART_MODEL = os.getenv("ALFRED_HEART_MODEL", "gemini-flash-lite-latest")
+_personal_at = 0.0
+
+
+def _in_a_heart_to_heart(prompt: str) -> bool:
+    return time.time() - _personal_at < 120 and care_engine.goes_on(prompt) and not _has_command(prompt)
+
+
+def _has_command(prompt: str) -> bool:
+    """"I'm tired, lock my pc" is still a command."""
+    clauses = _RE_COMPOUND_SPLIT.split((prompt or "").lower().replace(".", ","))
+    return any(_RE_COMMAND_START.match(_RE_POLITE_LEAD.sub("", c.strip())) for c in clauses if c)
+
+
+def _who_answers(prompt: str) -> tuple:
+    """(client, model). When they talk about themselves, the model that writes like a person: told "I did feel the
+    earthquake", one said "Good to hear you felt it, sir", the other "Good grief, sir. Did the house take a rattle?"
+    It is some half a second slower, so ordinary questions stay with the quick one."""
+    global _personal_at
+    smart = shared.get_brain(smart=True)
+    now = time.time()
+    personal = care_engine.about_them(prompt) or care_engine.between_us(prompt) or _in_a_heart_to_heart(prompt)
+    if not personal or not HEART_MODEL:
+        return smart
+    _personal_at = now
+    import brain_pool
+    return next((p for p in brain_pool.candidates(*smart) if p[1] == HEART_MODEL), smart)
+
+
+def _answers_an_offer(prompt: str) -> bool:
+    """"Keep it random but strategic", said to "Which robot do you want?" """
+    held, _conversation_history[:] = list(_conversation_history), _conversation_history[:-1]
+    try:
+        return _offered_to_build()
+    finally:
+        _conversation_history[:] = held
 
 
 def _chat_path(turn: _Turn) -> str:
     """No tools needed: lightweight streamed LLM conversation."""
     print("[Chat-path] Simple conversation, using lightweight LLM.")
     _push_user_turn(turn.prompt)
-    client, model_name = shared.get_brain(smart=True)
+    client, model_name = _who_answers(turn.prompt)
     chat_system = _build_chat_system_prompt(turn.prompt, model_name)
     messages = [{'role': 'system', 'content': chat_system}] + _conversation_history[-12:]
     spoken = []
@@ -2350,11 +3018,31 @@ def _chat_path(turn: _Turn) -> str:
 
     try:
         speech = _chat_with_fallback(client, model_name, messages, say if turn.tts_callback else None, spoken)
+        if speech == "[CODE]" or (speech == "[TOOLS]" and _answers_an_offer(turn.prompt)):
+            _conversation_history.pop()
+            print("[Chat-path] That is building, not talking: handing it to Claude Code.")
+            reply = _hand_over(turn)
+            if reply is not None:
+                return reply
+            if speech == "[CODE]" and _project_talked_about() is not None:
+                print("[Chat-path] Nothing to build after all: the agent answers.")
+                return _agent_path(turn)
+            if speech == "[CODE]":
+                _push_user_turn(turn.prompt)
+                speech = f"That's code, {persona_engine.get_active_persona().honorific}, and better written than read out. Which project shall it go into?"
+                if turn.tts_callback:
+                    turn.tts_callback(speech)
+                return _record_reply(turn, speech)
+            _push_user_turn(turn.prompt)
         if speech == "[TOOLS]":
             print("[Chat-path] Needs tools, handing over to the agent.")
             _conversation_history.pop()
+            turn.must_act = True
             return _agent_path(turn)
         if speech == "[IGNORE]":
+            if _was_for_him():
+                _conversation_history.pop()
+                return _ask_again(turn)
             print(f"\n[Chat-path] Ignored background chatter. ({time.time()-turn.t0:.1f}s)")
             # Remove the user's junk prompt from history so it doesn't pollute context
             _conversation_history.pop()
@@ -2423,7 +3111,7 @@ def _strip_json_fences(content: str) -> str:
     return content
 
 
-def _run_agent_tools(agent: str, tools: list):
+def _run_agent_tools(agent: str, tools: list, may_add: bool = True):
     """Execute the requested tools in order.
 
     Returns (results, has_error, confirmation). A non-empty confirmation means
@@ -2435,7 +3123,8 @@ def _run_agent_tools(agent: str, tools: list):
         tool_name = t.get("tool")
         kwargs = t.get("kwargs", {})
         print(f"[{agent.upper()}] executing tool: {tool_name}({kwargs})")
-        res = str(core_tools.execute_tool(tool_name, kwargs))
+        import agent_brain
+        res = agent_brain.refuse_unasked_event(tool_name, may_add) or str(core_tools.execute_tool(tool_name, kwargs))
         print(f"       Result: {res}")
         if res.startswith("CONFIRMATION REQUIRED"):
             return results, has_error, res.replace("CONFIRMATION REQUIRED: ", "")
@@ -2445,7 +3134,7 @@ def _run_agent_tools(agent: str, tools: list):
     return results, has_error, ""
 
 
-def _agent_step(agent: str, messages: list):
+def _agent_step(agent: str, messages: list, may_add: bool = True):
     """One LLM round of the JSON agent loop. Returns (final_speech, done).
 
     Appends the model output and tool results to `messages` when another
@@ -2463,7 +3152,7 @@ def _agent_step(agent: str, messages: list):
     if not tools:
         return (speech_text if speech_text else "Task completed."), True
 
-    results, has_error, confirmation = _run_agent_tools(agent, tools)
+    results, has_error, confirmation = _run_agent_tools(agent, tools, may_add)
     if confirmation:
         # Stop here and ask the user; never let the model talk past the gate
         return confirmation, True
@@ -2489,20 +3178,33 @@ def _native_agent_path(turn: _Turn):
     title = persona.get_title(USER_NAME)
     history = list(_conversation_history)
     try:
+        context = _chat_context_sections(turn.prompt, title)
+        if getattr(turn, "about_last", False):
+            context += ("\nTHIS IS ABOUT THE LAST THING YOU SAID. They mean that very event or item, not others of its kind. Look up exactly "
+                        "that one with get_news or search_web (its place and date as search words). Say only what you find; if the results "
+                        "don't cover part of the question, say you couldn't find that part. No reassurance that isn't in the results.")
         result = agent_brain.run(turn.prompt, history, persona, title,
-                                 context=_chat_context_sections(turn.prompt, title),
-                                 tts_callback=turn.tts_callback, must_act=getattr(turn, "must_act", False))
+                                 context=context,
+                                 tts_callback=turn.tts_callback, must_act=getattr(turn, "must_act", False),
+                                 **({"without": ("get_earthquakes",)} if getattr(turn, "about_last", False) else {}))
     except Exception as e:
         print(f"[Agent] Native agent crashed, falling back: {e}")
         return None
     if result is None:
         return None
     speech = result["speech"]
+    if speech.strip() == "[IGNORE]" and _was_for_him():
+        return _ask_again(turn)
     if speech.strip() == "[IGNORE]":
         print(f"\n[Agent] Ignored background chatter. ({time.time()-turn.t0:.1f}s)")
         if turn.tts_callback:
             turn.tts_callback("[IGNORE]")
         return "[IGNORE]"
+    if "```" in speech and len(plain_speech.without_code(speech)) < len(speech) / 2 and _project_talked_about() is not None:
+        print("[Agent] Answered with code instead of work: handing it to Claude Code.")
+        reply = _hand_over(turn)
+        if reply is not None:
+            return reply
     _push_user_turn(turn.prompt)
     return _record_reply(turn, speech)
 
@@ -2514,6 +3216,8 @@ def _agent_path(turn: _Turn) -> str:
         if reply is not None:
             return reply
     print("[Manager] Analyzing task to delegate...")
+    import agent_brain
+    may_add = agent_brain.wants_event(turn.prompt, _conversation_history[-6:])
     _push_user_turn(turn.prompt)
     target_agent = _select_agent(turn.lower)
     print(f"[Manager] Delegating to -> {target_agent.upper()} AGENT")
@@ -2524,20 +3228,20 @@ def _agent_path(turn: _Turn) -> str:
     final = ""
     for _ in range(_AGENT_MAX_ITERATIONS):
         try:
-            final, done = _agent_step(target_agent, messages)
+            final, done = _agent_step(target_agent, messages, may_add)
         except json.JSONDecodeError as e:
             print(f"[System Error] Bad JSON: {e}")
-            final = "I didn't quite catch that format. Let me try again."
+            final = f"Forgive me, {persona_engine.get_active_persona().honorific}, I lost my thread there. Would you ask me once more?"
             break
         except Exception as e:
             print(f"[System Error] LLM call failed: {e}")
-            final = "I encountered an error trying to process that."
+            final = f"Forgive me, {persona_engine.get_active_persona().honorific}, I lost my thread there. Would you ask me once more?"
             break
         if done:
             break
 
     if not final:
-        final = "I'm sorry sir, I seem to have gotten stuck in a loop."
+        final = f"I'm sorry, {persona_engine.get_active_persona().honorific}, I've gone round in circles on that one. Could you put it another way?"
     if turn.tts_callback:
         turn.tts_callback(final)
     return _record_reply(turn, final)

@@ -34,7 +34,8 @@ import requests
 BACKEND = "http://127.0.0.1:8000"
 PANEL_W, PANEL_H = 720, 320
 STRIP_W, STRIP_H = 240, 4
-MASCOT_CSS = 120  # the desktop butler renderer, in CSS px (the drawn body is ~60% of it)
+MASCOT_CSS = 150  # the desktop butler renderer, in CSS px; he stands about 135 tall in it
+CHOICE = os.path.join(os.path.expanduser("~"), ".alfred", "notch.json")  # web/app.py reads it when he starts
 
 user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 gdi32 = ctypes.windll.gdi32 if sys.platform == "win32" else None
@@ -113,9 +114,17 @@ class NotchApi:
         self._alpha = None
         self._last_shape = None
         self._monitor = None
+        self._away = False  # out of the way of something full-screen
         self._butler = None  # DesktopButler, the second window
 
     def close(self):
+        """Put away by the user: he stays inside the app from now on, until they put him back on the desktop."""
+        try:
+            os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+            with open(CHOICE, "w", encoding="utf-8") as f:
+                json.dump({"on_desktop": False}, f)
+        except OSError as e:
+            _log(f"choice not saved: {e!r}")
         if self._butler:
             self._butler.destroy()
         if self._window:
@@ -123,7 +132,7 @@ class NotchApi:
 
     # ── desktop butler (called from the notch page) ──
     def butler_out(self, reason="", accent=""):
-        if self._butler and self._hwnd and hasattr(self, "_mon_rect"):
+        if self._butler and self._hwnd and hasattr(self, "_mon_rect") and not self._away:
             self._butler.step_out(str(reason), str(accent))
 
     def butler_home(self):
@@ -168,6 +177,7 @@ class NotchApi:
         # Start as the invisible wake strip on the cursor's monitor
         self._place_on_cursor_monitor(force=True)
         threading.Thread(target=self._follow_cursor_monitor, daemon=True).start()
+        threading.Thread(target=self._watch_pointer, daemon=True).start()
 
     # ── multi-monitor: the hidden notch moves to the top-centre of the screen you're on ──
     def _cursor_monitor(self):
@@ -186,6 +196,7 @@ class NotchApi:
         self._monitor = mon
         m = info.rcMonitor
         self._mon_rect = (m.left, m.top, m.right)
+        self._mon_box = (m.left, m.top, m.right, m.bottom)
         # Move onto that monitor first so Windows applies its DPI, then re-fit the window
         user32.SetWindowPos(self._hwnd, HWND_TOPMOST, (m.left + m.right) // 2, m.top, 1, 1, SWP_NOACTIVATE)
         try:
@@ -200,10 +211,54 @@ class NotchApi:
         while self._hwnd:
             time.sleep(0.5)
             try:
+                away = self._full_screen()
+                if away != self._away:
+                    self._away = away
+                    user32.ShowWindow(self._hwnd, SW_HIDE if away else SW_SHOWNOACTIVATE)
                 if self._last_shape and self._last_shape[5]:  # only while hidden, never mid-use
                     self._place_on_cursor_monitor()
             except Exception as e:
                 _log(f"monitor follow failed: {e!r}")
+
+    # ── a film or a game fills the screen: he keeps out of it ──
+    def _full_screen(self):
+        front = user32.GetForegroundWindow()
+        if not front or not hasattr(self, "_mon_rect"):
+            return False
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(front, name, 64)
+        if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow"):  # the desktop itself
+            return False
+        r = wintypes.RECT()
+        user32.GetWindowRect(front, ctypes.byref(r))
+        return (r.left, r.top, r.right, r.bottom) == self._mon_box
+
+    # ── his eyes follow the pointer anywhere on the screen, not only over the notch ──
+    def _watch_pointer(self):
+        last = None
+        while self._hwnd:
+            time.sleep(0.12)
+            try:
+                b = self._butler
+                out = b is not None and b._state == "out" and b._pos
+                if not out and (self._away or not self._last_shape or self._last_shape[5]):
+                    continue  # nobody can see him
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                if last and abs(pt.x - last[0]) + abs(pt.y - last[1]) < 12:
+                    continue
+                last = (pt.x, pt.y)
+                if out:
+                    page, x0, y0 = b._window, *b._pos
+                else:
+                    r = wintypes.RECT()
+                    user32.GetWindowRect(self._hwnd, ctypes.byref(r))
+                    page, x0, y0 = self._window, r.left, r.top
+                x, y = round((pt.x - x0) / self._scale), round((pt.y - y0) / self._scale)
+                page.evaluate_js(f"window.__alfredPointer && window.__alfredPointer({x}, {y})")
+            except Exception as e:
+                _log(f"pointer watch failed: {e!r}")
+                time.sleep(5)
 
     def _set_alpha(self, alpha):
         if alpha != self._alpha:
@@ -228,7 +283,7 @@ class NotchApi:
             pw, ph = int(STRIP_W * s), max(1, int(STRIP_H * s))  # invisible wake strip
         else:
             pw, ph = max(1, int(round(w * s))), max(1, int(round(h * s)))
-        user32.SetWindowPos(self._hwnd, HWND_TOPMOST, (left + right - pw) // 2, top, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        user32.SetWindowPos(self._hwnd, HWND_TOPMOST, (left + right - pw) // 2, top, pw, ph, SWP_NOACTIVATE | (0 if self._away else SWP_SHOWWINDOW))
         if hidden or h < 2:
             user32.SetWindowRgn(self._hwnd, None, True)
             self._set_alpha(1)
@@ -485,8 +540,8 @@ class DesktopButler:
         if n._last_shape and n._last_shape[5]:  # hidden: the top-centre wake strip
             return (r.left + r.right) // 2, r.top
         if r.bottom - r.top > 60 * s:  # expanded: his big spot
-            return r.left + int(70 * s), r.top + int(92 * s)
-        return r.left + int(24 * s), r.top + int(16 * s)
+            return r.left + int(88 * s), (r.top + r.bottom) // 2
+        return r.left + int(24 * s), r.top + int(18 * s)
 
     def _fly(self, gen, start, end, dur, hop):
         """Hop between two window centres along an arc; False if a newer flight took over."""

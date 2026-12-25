@@ -6,6 +6,7 @@
 
 # --- Core ---
 groq>=0.5.0               # Groq LLM inference
+edge-tts==7.3.1            # his voice; pinned because edge_voice.py speaks its protocol
 python-dotenv>=1.0.0      # .env file loading
 requests>=2.31.0          # HTTP client
 
@@ -19,6 +20,7 @@ jinja2>=3.1.0             # Template engine (FastAPI dependency)
 pyaudio>=0.2.14           # Microphone input
 pyttsx3>=2.90             # Fallback TTS engine
 vosk>=0.3.45              # Offline wake-word / STT
+silero-vad>=6.0           # Tells speech from noise (its ONNX model only; torch isn't loaded)
 chatterbox-tts            # Emotional TTS with voice cloning (Resemble AI)
 
 # --- Computer Vision ---

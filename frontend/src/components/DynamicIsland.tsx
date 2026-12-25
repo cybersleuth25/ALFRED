@@ -1,35 +1,32 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowsInLineHorizontal,
-  ArrowsOutLineHorizontal,
-  Bug,
+  ArrowUp,
   CaretLeft,
   CaretUp,
-  CursorClick,
-  Ear,
-  EarSlash,
-  LockOpen,
-  Monitor,
-  MoonStars,
-  MusicNote,
+  GearSix,
   Pause,
-  Person,
   Play,
   ShieldCheck,
-  Timer,
-  X,
+  SkipBack,
+  SkipForward,
+  SpeakerHigh,
+  SpeakerSlash,
+  Warning,
 } from "@phosphor-icons/react";
 import ButlerMascot from "./ButlerMascot";
 import Core from "../ui/Core";
-import type { BotMood } from "../mascot/butlerBot";
+import { greeting } from "../lib/greeting";
+import { moodFor, type Stand } from "../mascot/butlerBot";
 
-// Coucou-style notch for Alfred.
-// hidden (only a 240×6 wake strip) → compact 288×32 (peek / live activity) → expanded 640×176.
-// The little butler springs between his compact and expanded spots, like Mochi.
+// The notch: Alfred's place at the top of the screen.
+// hidden (only a 240×6 wake strip) → compact (34 high) → expanded.
+// Compact has two widths. While there are words to read it fits them; when something merely goes on (a song, a
+// focus session, a meeting) it rests at just the butler and one small sign of it, so it stays out of the way.
+// Its bottom hem is the clock: how far the song or the focus block has come, how long an approval still waits.
 
 type OrbState = "idle" | "listening" | "processing" | "speaking";
 type Mode = "hidden" | "compact" | "expanded";
-type View = "overview" | "approval" | "health";
+type View = "overview" | "approval" | "health" | "settings";
 
 export interface PendingApproval {
   tool: string;
@@ -57,12 +54,17 @@ export interface DynamicIslandProps {
   sentryActive?: boolean;
   approval?: PendingApproval | null;
   alert?: NotchAlert | null;
+  /** He is muted: he neither listens nor speaks until called back */
+  halted?: boolean;
+  onToggleHalt?: () => void;
   /** Alfred's sentence is frozen mid-word; the notch shows a resume button instead of pause */
   paused?: boolean;
   onTogglePause?: () => void;
   /** Live focus / meeting state from the event stream, so the notch reacts at once instead of on its next poll */
   focusState?: { active: boolean; phase: string; remaining: number } | null;
   meetingState?: { active: boolean; elapsed_seconds: number; title?: string } | null;
+  /** Goes up whenever a coding job starts, ends or is answered */
+  codingVersion?: number;
   /** The pending approval ran out of time (the backend drops it silently) */
   onApprovalExpire?: () => void;
   /** Rendered inside the frameless desktop window (desktop_island.py) */
@@ -94,6 +96,11 @@ interface MeetingStatus {
   at: number;
 }
 
+interface CodingJob {
+  name: string;
+  state: "running" | "done" | "failed";
+}
+
 interface HealthCheck {
   id: string;
   label: string;
@@ -102,21 +109,9 @@ interface HealthCheck {
   fix?: string;
 }
 
-interface Health {
-  ok: boolean;
-  checks: HealthCheck[];
-}
-
-// Live activities, most relevant first; the compact notch only has room for the top one
-type Activity =
-  | { kind: "approval" }
-  | { kind: "voice" }
-  | { kind: "meeting"; elapsed: number }
-  | { kind: "focus"; remaining: number; frac: number; phase: string }
-  | { kind: "music"; frac: number }
-  | { kind: "sentry" }
-  | { kind: "git"; changes: number };
-const ACTIVITY_W: Record<Activity["kind"], number> = { approval: 58, voice: 22, meeting: 50, focus: 56, music: 44, sentry: 14, git: 30 };
+// What is going on, most relevant first; the compact notch only has room for the top one
+type Activity = "approval" | "muted" | "voice" | "meeting" | "focus" | "coding" | "music" | "sentry";
+const ACTIVITY_W: Record<Activity, number> = { approval: 0, muted: 16, voice: 20, meeting: 48, focus: 36, coding: 20, music: 20, sentry: 14 };
 
 declare global {
   interface Window {
@@ -134,49 +129,77 @@ declare global {
 }
 
 // ── Layout ──
-const EXPANDED = { w: 640, h: 176, r: 22 };
+const W = 600;
+const COLUMN = 176; // his side of the open notch
 const HIDDEN = { w: 184, h: 0, r: 14 };
-const BOT_CANVAS = 100; // drawn once at this size, then scaled
-const BOT_SPOT = {
-  hidden: { cx: 46, cy: 16, d: 6 },
-  compact: { cx: 24, cy: 16, d: 22 },
-  capsule: { cx: 26, cy: 16, d: 22 },
-  expanded: { cx: 70, cy: 92, d: 60 },
-};
+const COMPACT_H = 34;
+const CANVAS_H = 260;
+// Closed, the notch's edge cuts him off at the chest; open, he stands on it
+const STAND = { away: { x: 25, y: 84, r: 11.6 }, compact: { x: 25, y: 42.6, r: 11.6 } };
+const CORE = 100; // Jarvis and Friday are the core itself: drawn once at this size, then scaled
 const SPRING = "cubic-bezier(0.3, 1.25, 0.4, 1)";
 const SETTLE = "cubic-bezier(0.4, 0, 0.2, 1)";
 const PERSONAS = [
-  { id: "alfred", label: "Alfred", col: "#cfa85e" },
-  { id: "jarvis", label: "Jarvis", col: "#72c6d9" },
-  { id: "friday", label: "Friday", col: "#ec6a79" },
+  { id: "alfred", label: "Alfred" },
+  { id: "jarvis", label: "Jarvis" },
+  { id: "friday", label: "Friday" },
 ];
 
 const CSS = `
-.ci { --dim:var(--ink-2); --dim3:var(--ink-3); --card:var(--surface); --flat:var(--bg-sunken); font-family: "Geist Variable", system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif; }
-.ci .view { position:absolute; inset:0; opacity:0; transform: translateY(-4px) scale(.985); transition: opacity .16s ease-in, transform .16s ease-in; pointer-events:none; }
-.ci .view.on { opacity:1; transform:none; transition: opacity .3s ease-out .16s, transform .3s ${SPRING} .16s; pointer-events:auto; }
-.ci .pill { height:28px; border-radius:999px; background:var(--flat); border:1px solid var(--line-strong); color:var(--ink); font:500 11px/1 "Geist Variable",system-ui,"Segoe UI",sans-serif; padding:0 9px; display:inline-flex; align-items:center; gap:5px; transition: transform .2s ${SPRING}, background .18s, border-color .18s; white-space:nowrap; }
-.ci .pill:hover { background:var(--surface-2); border-color:color-mix(in oklab, var(--accent) 45%, transparent); transform: translateY(-1px); }
-.ci .pill:active { transform: scale(.96); }
-.ci .pill.primary { background:var(--accent); border-color:transparent; color:var(--accent-ink); }
-.ci .round { width:22px; height:22px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.12); color:var(--dim3); display:grid; place-items:center; font-size:11px; }
-.ci .round:hover { color:var(--ink); }
-.ci .round.on, .ci .pill.on { color:var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
-.ci .pill:disabled { opacity:.55; pointer-events:none; }
-@keyframes ci-eq { 0%,100% { transform: scaleY(.3) } 50% { transform: scaleY(1) } }
-@keyframes ci-rec { 0%,100% { opacity:1 } 50% { opacity:.3 } }
-.ci .rec { animation: ci-rec 1.6s ease-in-out infinite; }
-.ci .chip { height:22px; border-radius:999px; background:var(--flat); border:1px solid rgba(255,255,255,.12); color:var(--dim); font:500 10.5px/1 system-ui,"Segoe UI",sans-serif; padding:0 8px; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
-.ci button.chip:hover { border-color:rgba(255,255,255,.24); color:var(--ink); }
-.ci .eq i { display:block; width:2.5px; height:12px; border-radius:2px; animation: ci-eq .8s ease-in-out infinite; transform-origin:center; }
+.ci { font-family: "Geist Variable", system-ui, "Segoe UI", sans-serif; }
+.ci .view { position:absolute; inset:0; opacity:0; visibility:hidden; transform: translateY(-4px); transition: opacity .14s ease-in, transform .14s ease-in, visibility 0s .14s; }
+.ci .view.on { opacity:1; visibility:visible; transform:none; transition: opacity .28s ease-out .12s, transform .3s ${SPRING} .12s; }
+.ci .say { font-family: var(--voice); font-weight: var(--voice-weight); letter-spacing: var(--voice-tracking); font-size: 19px; line-height: 23px; color: var(--ink); text-wrap: pretty; }
+.ci .say.long { font-size: 16px; line-height: 20px; }
+.ci .btn { height:30px; border-radius:999px; background:var(--surface-2); color:var(--ink); font-weight:500; font-size:12px; padding:0 13px; display:inline-flex; align-items:center; justify-content:center; gap:6px; white-space:nowrap; transition: background .16s, transform .16s; }
+.ci .btn:hover { background:var(--surface-3); }
+.ci .btn:active, .ci .ico:active { transform: scale(.95); }
+.ci .btn.primary { background:var(--accent); color:var(--accent-ink); }
+.ci .btn.primary:hover { filter: brightness(1.08); }
+.ci .btn:disabled { opacity:.5; pointer-events:none; }
+.ci .ico { width:26px; height:26px; flex:none; border-radius:999px; color:var(--ink-3); display:grid; place-items:center; transition: background .16s, color .16s, transform .16s; }
+.ci .ico:hover { background:var(--surface-2); color:var(--ink); }
+.ci .ico.on { color:var(--accent); }
+.ci :is(.btn, .ico, .row, input):focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.ci input:focus-visible { outline-width:1px; border-radius:999px !important; }
+.ci .slot { min-width:0; height:42px; border-radius:12px; background:var(--surface); display:flex; align-items:center; gap:10px; padding:0 8px 0 12px; }
+.ci .row { width:100%; min-height:29px; display:flex; align-items:center; gap:10px; font-size:12.5px; color:var(--ink); text-align:left; border-radius:8px; }
+.ci .seg { height:26px; padding:0 11px; border-radius:999px; font-size:12px; color:var(--ink-2); }
+.ci .seg.on { background:var(--accent); color:var(--accent-ink); font-weight:500; }
+.ci .sw { margin-left:auto; flex:none; width:30px; height:18px; border-radius:999px; background:var(--surface-3); position:relative; transition: background .2s; }
+.ci .sw::after { content:""; position:absolute; top:3px; left:3px; width:12px; height:12px; border-radius:50%; background:var(--ink-2); transition: transform .24s ${SPRING}, background .2s; }
+.ci [aria-checked="true"] .sw { background:var(--accent); }
+.ci [aria-checked="true"] .sw::after { transform: translateX(12px); background:var(--accent-ink); }
+@keyframes ci-rec { 0%,100% { opacity:1 } 50% { opacity:.35 } }
+.ci .rec { width:8px; height:8px; flex:none; border-radius:50%; background:var(--danger); animation: ci-rec 2s steps(1) infinite; }
+.ci .bars { display:flex; align-items:center; gap:2.5px; flex:none; }
+.ci .bars i { display:block; width:2.5px; height:12px; border-radius:2px; background:var(--accent); transform-origin:center; transform: scaleY(.3); }
+.ci .bars.work i { height:4px; width:4px; border-radius:50%; transform:none; }
+@media (prefers-reduced-motion: reduce) { .ci .rec { animation:none } .ci .view, .ci .view.on { transition-duration:.01s; transition-delay:0s } }
 `;
 
 const clock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
-const greeting = (h: string) => {
-  const hr = new Date().getHours();
-  return `${hr < 5 ? "Up late" : hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening"}, ${h}.`;
-};
+/** A choice kept on this computer */
+function useStored(key: string, fallback: boolean): [boolean, () => boolean] {
+  const [on, setOn] = useState(() => {
+    try {
+      return (localStorage.getItem(key) ?? String(fallback)) === "true";
+    } catch {
+      return fallback;
+    }
+  });
+  const toggle = () => {
+    setOn(!on);
+    try {
+      localStorage.setItem(key, String(!on));
+    } catch {
+      // storage unavailable; the choice lasts for this session
+    }
+    return !on;
+  };
+  return [on, toggle];
+}
 
 export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   orbState,
@@ -186,10 +209,13 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   sentryActive = false,
   approval = null,
   alert = null,
+  halted = false,
+  onToggleHalt,
   paused = false,
   onTogglePause,
   focusState = null,
   meetingState = null,
+  codingVersion = 0,
   onApprovalExpire,
   standalone = false,
   onClose,
@@ -199,91 +225,41 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   // Summary of the approval whose card is unfolded (null: folded, or the butler went to fetch you)
   const [approvalCard, setApprovalCard] = useState<string | null>(null);
   const [recentCaption, setRecentCaption] = useState(false);
+  const [lastWords, setLastWords] = useState(false); // still worth reading if the notch is opened now
   const [finished, setFinished] = useState(false);
+  const [greets, setGreets] = useState(false);
   const [sleepy, setSleepy] = useState(false);
   const [focus, setFocus] = useState<FocusState | null>(null);
   const [music, setMusic] = useState<NowPlaying | null>(null);
+  const [newSong, setNewSong] = useState(false);
   const [focusTotal, setFocusTotal] = useState({ phase: "", total: 0 });
   const [meeting, setMeeting] = useState<MeetingStatus | null>(null);
-  const [gitChanges, setGitChanges] = useState(0);
-  const [health, setHealth] = useState<Health | null>(null); // null: no /api/health, pill hidden
-  const [healthOpen, setHealthOpen] = useState(false);
+  const [coding, setCoding] = useState<CodingJob | null>(null);
+  const [checks, setChecks] = useState<HealthCheck[]>([]);
+  const [page, setPage] = useState<"overview" | "health" | "settings">("overview");
   const [now, setNow] = useState(() => Date.now());
-  const [peek, setPeek] = useState<string | null>(null);
+  const [peek, setPeek] = useState<{ text: string; bell: boolean } | null>(null);
   const [butlerOut, setButlerOut] = useState(false);
   const [earOn, setEarOn] = useState(false);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [reply, setReply] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [trusted, setTrusted] = useState(0);
+  const [approvalDeadline, setApprovalDeadline] = useState(0);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const islandRef = useRef<HTMLDivElement>(null);
   const textMeasureRef = useRef<HTMLSpanElement>(null);
   const [measuredTextWidth, setMeasuredTextWidth] = useState(110);
-  const [idleCapsule, setIdleCapsule] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("alfred_notch_idle_capsule") === "true";
-    } catch {
-      return false;
-    }
-  });
 
-  // Open on hover (Coucou's "Open on hover"): resting on the notch opens it; it folds
-  // shortly after the pointer leaves unless you clicked inside.
-  const [openOnHover, setOpenOnHover] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("alfred_notch_open_on_hover") === "true";
-    } catch {
-      return false;
-    }
-  });
+  // Resting on the notch opens it; it folds shortly after the pointer leaves unless you clicked inside
+  const [openOnHover, toggleOpenOnHover] = useStored("alfred_notch_open_on_hover", false);
   const hoverOpened = useRef(false);
-  const [trusted, setTrusted] = useState(0);
-  const toggleOpenOnHover = () => {
-    setOpenOnHover((prev) => {
-      try {
-        localStorage.setItem("alfred_notch_open_on_hover", String(!prev));
-      } catch {
-        // storage unavailable; setting lasts for this session
-      }
-      return !prev;
-    });
-  };
-
-  // Desktop butler (desktop window only): he steps out of the notch when something needs you
-  const [desktopButler, setDesktopButler] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("alfred_notch_desktop_butler") !== "false";
-    } catch {
-      return true;
-    }
-  });
-  const toggleDesktopButler = () => {
-    const next = !desktopButler;
-    setDesktopButler(next);
-    try {
-      localStorage.setItem("alfred_notch_desktop_butler", String(next));
-    } catch {
-      // storage unavailable; setting lasts for this session
-    }
-    if (!next) window.pywebview?.api?.butler_home?.();
-  };
-
-  const toggleIdleCapsule = () => {
-    setIdleCapsule((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("alfred_notch_idle_capsule", String(next));
-      } catch {
-        // storage unavailable (private mode); the toggle still works for this session
-      }
-      return next;
-    });
-  };
+  // Desktop window only: he steps out of the notch when something needs you
+  const [desktopButler, toggleDesktopButler] = useStored("alfred_notch_desktop_butler", true);
 
   const leaveTimer = useRef<number | undefined>(undefined);
-  const [approvalDeadline, setApprovalDeadline] = useState(0);
   const lastShape = useRef("");
   const prevOrb = useRef(orbState);
 
@@ -291,53 +267,74 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const honorific = persona.name === "friday" ? "boss" : "sir";
   // Alfred is a butler and keeps his mascot; Jarvis and Friday are the core itself
   const isAlfred = persona.name.toLowerCase() === "alfred";
+  const name = PERSONAS.find((p) => p.id === persona.name.toLowerCase())?.label ?? persona.display_name;
 
   const handleClose = () => {
-    if (standalone && window.pywebview?.api?.close) {
-      window.pywebview.api.close();
-    } else if (standalone) {
-      window.close();
-    }
+    if (standalone && window.pywebview?.api?.close) window.pywebview.api.close();
+    else if (standalone) window.close();
     onClose?.();
   };
 
   // ── Live clocks (ticked locally between polls) ──
   const since = (at: number) => Math.max(0, (now - at) / 1000);
   const focusLeft = focus?.active ? Math.max(0, Math.round(focus.remaining - since(focus.at))) : 0;
-  const focusClock = focus?.active ? clock(focusLeft) : "";
+  const focusFrac = focus?.active && focusTotal.total ? 1 - focusLeft / focusTotal.total : 0;
   const musicDur = music?.duration_ms ?? 0;
   const musicPos = music && musicDur ? Math.min(musicDur, (music.progress_ms ?? 0) + (music.playing ? since(music.at) * 1000 : 0)) : 0;
   const meetingElapsed = meeting?.active ? Math.round(meeting.elapsed_seconds + since(meeting.at)) : 0;
-  const failing = health ? health.checks.filter((c) => !c.ok) : [];
+  const failing = checks.filter((c) => !c.ok);
   const approvalKey = approval ? approval.id ?? approval.summary : null;
   const approvalLeft = approval && approvalDeadline ? Math.max(0, Math.round((approvalDeadline - now) / 1000)) : approval?.expires_in ?? 0;
 
-  const activities: Activity[] = [];
-  if (approval) activities.push({ kind: "approval" });
-  if (orbState !== "idle") activities.push({ kind: "voice" });
-  if (meeting?.active) activities.push({ kind: "meeting", elapsed: meetingElapsed });
-  if (focus?.active)
-    activities.push({ kind: "focus", remaining: focusLeft, phase: focus.phase, frac: focusTotal.total ? 1 - focusLeft / focusTotal.total : 0 });
-  if (music?.playing) activities.push({ kind: "music", frac: musicDur ? musicPos / musicDur : 0 });
-  if (sentryActive) activities.push({ kind: "sentry" });
-  if (gitChanges > 0) activities.push({ kind: "git", changes: gitChanges });
-  const topActivity = activities[0];
-  const hasChips = !!(meeting?.active || focus?.active || music?.playing || gitChanges > 0 || failing.length > 0);
+  const voice = !halted && orbState !== "idle";
+  const activity: Activity | null = approval
+    ? "approval"
+    : halted
+    ? "muted"
+    : voice
+    ? "voice"
+    : meeting?.active
+    ? "meeting"
+    : focus?.active
+    ? "focus"
+    : coding?.state === "running"
+    ? "coding"
+    : music?.playing
+    ? "music"
+    : sentryActive
+    ? "sentry"
+    : null;
 
-  const caption =
+  // What he says; a song's name is not his words, so it only shows while the notch is closed
+  const said =
     reply ??
-    peek ??
-    (orbState === "listening"
+    peek?.text ??
+    (approval
+      ? `May I have a word, ${honorific}?`
+      : halted
+      ? `Muted. Say “${name}, wake up” when you want me.`
+      : orbState === "listening"
       ? `Listening, ${honorific}…`
       : orbState === "processing"
       ? "One moment…"
       : latestTranscript && (recentCaption || orbState === "speaking")
       ? latestTranscript
+      : null);
+  const line = said ?? (open && lastWords ? latestTranscript : greeting(honorific));
+  const long = line.length > 66;
+  const caption =
+    said ??
+    (activity === "meeting"
+      ? meeting?.title || "Taking notes"
+      : activity === "focus"
+      ? focus?.phase === "focus"
+        ? "Focusing"
+        : "On a break"
+      : activity === "coding"
+      ? `Working on ${coding?.name}`
       : music?.playing
       ? `${music.song}, ${music.artist}`
-      : approval
-      ? "Something needs your approval."
-      : greeting(honorific));
+      : line);
 
   useLayoutEffect(() => {
     let gone = false;
@@ -370,50 +367,53 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   }, [standalone, persona.name]);
 
   // ── Mode / view resolution ──
-  const live = orbState !== "idle" || recentCaption || !!peek || !!focus?.active || !!music?.playing || !!meeting?.active || finished;
+  const words = voice || recentCaption || !!peek || !!reply || !!approval || finished || newSong;
+  const goingOn = !!activity && activity !== "sentry";
   const showApproval = !!approval && approvalCard === approval.summary;
-  const mode: Mode = open || showApproval ? "expanded" : hovered || live || approval ? "compact" : "hidden";
-  const view: View = approval && (showApproval || open) ? "approval" : healthOpen && failing.length ? "health" : "overview";
+  const mode: Mode = open || showApproval ? "expanded" : hovered || words || goingOn ? "compact" : "hidden";
+  const view: View = approval && (showApproval || open) ? "approval" : page === "health" && !failing.length ? "overview" : page;
+  const resting = mode === "compact" && !hovered && !words;
 
-  // Flexible width: wraps content snugly instead of a rigid 288px box
-  const isCapsule =
-    idleCapsule && mode === "compact" && !hovered && orbState === "idle" && !recentCaption && !peek && !music?.playing && !approval && !focus?.active && !meeting?.active;
-  const compactWidth = isCapsule
-    ? 52
-    : Math.max(Math.min(160, maxCompact), Math.min(maxCompact, measuredTextWidth + 48 + (topActivity ? ACTIVITY_W[topActivity.kind] + 8 : 0) + (failing.length ? 12 : 0) + 36));
-  const compactRadius = isCapsule ? 16 : 14;
-
+  const slots = [!!music, !!focus?.active, !!meeting?.active, !!coding].filter(Boolean).length;
+  const height = view === "approval" ? 184 : view === "settings" ? 210 : view === "health" ? 190 : (slots ? 208 : 162) + (long ? 38 : 0);
+  const activityW = activity ? ACTIVITY_W[activity] : 0;
   const size =
     mode === "expanded"
-      ? EXPANDED
+      ? { w: W, h: height, r: 24 }
       : mode === "compact"
-      ? { w: compactWidth, h: 32, r: compactRadius }
+      ? {
+          w: resting ? 50 + activityW + 16 : Math.max(Math.min(160, maxCompact), Math.min(maxCompact, 50 + measuredTextWidth + (activityW ? activityW + 12 : 0) + 18)),
+          h: COMPACT_H,
+          r: 15,
+        }
       : HIDDEN;
 
-  const spot =
-    mode === "expanded" && view === "approval"
-      ? { cx: 64, cy: 92, d: 56 }
-      : mode === "expanded"
-      ? BOT_SPOT.expanded
-      : mode === "compact"
-      ? isCapsule
-        ? BOT_SPOT.capsule
-        : BOT_SPOT.compact
-      : BOT_SPOT.hidden;
+  const stand: Stand = mode === "expanded" ? { x: 88, y: height - 13, r: 40 } : mode === "compact" ? STAND.compact : STAND.away;
+  const core = mode === "expanded" ? { x: 88, y: height / 2, d: 92 } : { x: 25, y: mode === "compact" ? COMPACT_H / 2 : -20, d: 24 };
 
-  const mood: BotMood = approval
-    ? "approval"
-    : finished
-    ? "finished"
-    : orbState === "listening"
-    ? "listening"
-    : orbState === "processing"
-    ? "thinking"
-    : orbState === "speaking"
-    ? "talking"
-    : sleepy && !hovered && !open
-    ? "sleeping"
-    : "idle";
+  const mood = moodFor({
+    approval: !!approval,
+    bell: !!peek?.bell,
+    halted,
+    orb: orbState,
+    finished,
+    greeting: greets,
+    notes: !!meeting?.active || coding?.state === "running",
+    focus: !!focus?.active && focus.phase === "focus",
+    music: !!music?.playing,
+    sleepy: sleepy && !hovered && !open,
+  });
+
+  const hem =
+    activity === "approval"
+      ? approval && approval.expires_in > 0
+        ? approvalLeft / approval.expires_in
+        : 0
+      : focus?.active
+      ? focusFrac
+      : music && musicDur
+      ? musicPos / musicDur
+      : 0;
 
   // ── Background polling ──
   const applyFocus = useCallback((f: Omit<FocusState, "at"> | null) => {
@@ -422,42 +422,40 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     // The API gives only what's left, so the longest we've seen this phase stands in for its length
     setFocusTotal((prev) => (prev.phase !== f.phase || f.remaining > prev.total ? { phase: f.phase, total: f.remaining } : prev));
   }, []);
+  const readMusic = useCallback(async () => {
+    const s = await fetch("/api/spotify/now_playing").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    setMusic(s?.song ? { ...s, at: Date.now() } : null);
+  }, []);
+  const readCoding = useCallback(async () => {
+    const d = await fetch("/api/coding/now").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    setCoding(d?.job ?? null);
+  }, []);
 
   useEffect(() => {
     const poll = async () => {
       const get = (u: string) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      const [f, s, a, m] = await Promise.all([get("/api/focus/status"), get("/api/spotify/now_playing"), get("/api/acoustic/status"), get("/api/meeting/status")]);
+      const [f, a, m] = await Promise.all([get("/api/focus/status"), get("/api/acoustic/status"), get("/api/meeting/status"), readMusic(), readCoding()]);
       const at = Date.now();
       applyFocus(f);
-      setMusic(s && s.song ? { ...s, at } : null);
       if (a) setEarOn(!!a.active);
       setMeeting(m && typeof m.active === "boolean" ? { ...m, at } : null);
       setNow(at);
     };
-    poll();
+    void poll();
     const id = window.setInterval(poll, 6000);
     return () => window.clearInterval(id);
-  }, [applyFocus]);
+  }, [applyFocus, readMusic, readCoding]);
 
-  // Slower checks: house health (pill hidden if the endpoint doesn't exist) and uncommitted JARVIS changes
+  useEffect(() => {
+    if (codingVersion) void readCoding();
+  }, [codingVersion, readCoding]);
+
   useEffect(() => {
     const poll = async () => {
-      const [h, g] = await Promise.all([
-        fetch("/api/health")
-          .then((r) => (r.status === 404 ? null : r.json()))
-          .catch(() => undefined),
-        fetch("/api/developer/git_status")
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null),
-      ]);
-      if (h === null) setHealth(null);
-      else if (h && Array.isArray(h.checks)) setHealth(h);
-      if (g && typeof g.status === "string") {
-        const n = /\((\d+) changed files?\)/.exec(g.status);
-        setGitChanges(n ? Number(n[1]) : 0);
-      }
+      const h = await fetch("/api/health").then((r) => r.json()).catch(() => null);
+      if (Array.isArray(h?.checks)) setChecks(h.checks);
     };
-    poll();
+    void poll();
     const id = window.setInterval(poll, 30_000);
     return () => window.clearInterval(id);
   }, []);
@@ -499,25 +497,43 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     return () => window.clearInterval(id);
   }, [ticking]);
 
+  // ── A new song says its name, then the notch goes back to resting ──
+  const song = music?.playing ? music.song : "";
+  useEffect(() => {
+    setNewSong(!!song);
+    if (!song) return;
+    const id = window.setTimeout(() => setNewSong(false), 5000);
+    return () => window.clearTimeout(id);
+  }, [song]);
+
   // ── New caption peeks for a few seconds ──
   useEffect(() => {
     if (!latestTranscript) return;
     setRecentCaption(true);
+    setLastWords(true);
     setReply(null);
-    const id = window.setTimeout(() => setRecentCaption(false), 5000);
-    return () => window.clearTimeout(id);
+    const ids = [window.setTimeout(() => setRecentCaption(false), 5000), window.setTimeout(() => setLastWords(false), 120_000)];
+    return () => ids.forEach((id) => window.clearTimeout(id));
   }, [latestTranscript]);
 
-  // ── Finished speaking → happy roll ──
+  // ── Finished speaking: a small bow ──
   useEffect(() => {
     const was = prevOrb.current;
     prevOrb.current = orbState;
     if (was === "speaking" && orbState === "idle") {
       setFinished(true);
-      const id = window.setTimeout(() => setFinished(false), 1600);
+      const id = window.setTimeout(() => setFinished(false), 1700);
       return () => window.clearTimeout(id);
     }
   }, [orbState]);
+
+  // ── Opened: he waves ──
+  useEffect(() => {
+    if (!open) return;
+    setGreets(true);
+    const id = window.setTimeout(() => setGreets(false), 1500);
+    return () => window.clearTimeout(id);
+  }, [open]);
 
   // ── Dozes off after two quiet minutes ──
   useEffect(() => {
@@ -572,7 +588,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   useEffect(() => {
     if (!alert) return;
     const reminder = alert.kind === "reminder";
-    setPeek(reminder ? `Reminder: ${alert.text}` : alert.text);
+    setPeek({ text: alert.text, bell: true });
     setReply(null);
     stepOut(alert.kind);
     const id = window.setTimeout(() => setPeek(null), reminder ? 12_000 : 7000);
@@ -582,7 +598,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   // ── Close: Esc, click outside, window blur (desktop) ──
   const close = useCallback(() => {
     setOpen(false);
-    setHealthOpen(false);
+    setPage("overview");
   }, []);
   const fold = useCallback(() => {
     close();
@@ -609,23 +625,28 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
 
   // ── Desktop window: report the island's live shape so the window can clip to it ──
   useEffect(() => {
-    if (!standalone) return;
-    let raf = 0;
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      const el = islandRef.current;
+    const el = islandRef.current;
+    if (!standalone || !el) return;
+    // Told whenever the notch changes size, which while it moves is every frame, and otherwise never
+    const tell = () => {
       const api = window.pywebview?.api;
-      if (!el || !api?.set_shape) return;
+      if (!api?.set_shape) return;
       const r = el.getBoundingClientRect();
       const radius = parseFloat(getComputedStyle(el).borderBottomLeftRadius) || 0;
-      // This runs every frame; the call into Python is only worth making while the notch is moving
       const shape = [r.left, r.top, r.width, r.height, radius].map((v) => Math.round(v * 2) / 2).join(",");
       if (shape === lastShape.current) return;
       lastShape.current = shape;
       api.set_shape(r.left, r.top, r.width, r.height, radius, r.height < 2);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const seen = new ResizeObserver(tell);
+    seen.observe(el);
+    window.addEventListener("pywebviewready", tell);
+    const again = window.setInterval(tell, 1000); // a missed one would leave the window the wrong size
+    return () => {
+      seen.disconnect();
+      window.removeEventListener("pywebviewready", tell);
+      window.clearInterval(again);
+    };
   }, [standalone]);
 
   // ── Hover with a 14px forgiving margin (padding on the root) ──
@@ -650,12 +671,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
 
   // How many commands are trusted with "Always" (shown so they can be forgotten)
   useEffect(() => {
-    if (mode !== "expanded") return;
+    if (page !== "settings") return;
     fetch("/api/approval")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setTrusted(d?.trusted ?? 0))
       .catch(() => undefined);
-  }, [mode, approval]);
+  }, [page]);
 
   // ── Actions ──
   const post = (url: string, body: unknown) =>
@@ -695,7 +716,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   };
 
   const quick = async (key: string, fn: () => Promise<unknown>) => {
-    if (busy) return; // one at a time: a second click on Debrief would start it speaking again
+    if (busy) return; // one at a time: a second click would start the day's summary all over again
     setBusy(key);
     try {
       await fn();
@@ -706,13 +727,39 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     }
   };
 
-  // Bot transform: canvas is BOT_CANVAS px; the drawn body is ~60% of it
-  const botScale = spot.d / (isAlfred ? 0.6 : 0.92) / BOT_CANVAS;
-  const glowSize = spot.d * 2.2;
-  const screen = (mode: string) =>
-    post("/api/screen/copilot", { query: "Analyze my screen for actionable assistance", mode })
-      .then((r) => r.json())
-      .then((d) => setReply(d.analysis ? String(d.analysis).slice(0, 220) : null));
+  const control = (action: "pause" | "resume" | "next" | "previous") =>
+    quick(action, async () => {
+      // the button answers at once; what Spotify says a moment later is what stays
+      if (action === "pause" || action === "resume")
+        setMusic((m) => m && { ...m, playing: action === "resume", progress_ms: musicPos, at: Date.now() });
+      const d = await (await post("/api/spotify/control", { action })).json();
+      if (!d.ok) setReply("Spotify didn't take that. It may not be open anywhere.");
+      window.setTimeout(readMusic, 600);
+    });
+  const toggleFocus = () =>
+    quick("focus", () =>
+      post("/api/focus/toggle", { action: "toggle" })
+        .then(() => fetch("/api/focus/status"))
+        .then((r) => r.json())
+        .then(applyFocus)
+    );
+  const readScreen = () =>
+    quick("screen", () =>
+      post("/api/screen/copilot", { query: "Analyze my screen for actionable assistance", mode: "general" })
+        .then((r) => r.json())
+        .then((d) => setReply(d.analysis ? String(d.analysis).slice(0, 260) : "I couldn't make out your screen."))
+    );
+  const debrief = () =>
+    quick("debrief", () => post("/api/debrief/run", { speak: true }).then((r) => r.json()).then((d) => setReply(d.spoken_text ?? "That's your day.")));
+  const toggleEar = () =>
+    quick("ear", () => post("/api/acoustic/toggle", { enabled: !earOn }).then((r) => r.json()).then((d) => setEarOn(!!d.active)));
+
+  const show = (v: View) => `view ${mode === "expanded" && view === v ? "on" : ""}`;
+  const foldButton = (
+    <Ico label="Fold" onClick={fold}>
+      <CaretUp size={14} weight="bold" />
+    </Ico>
+  );
 
   return (
     <div
@@ -725,11 +772,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       <style>{CSS}</style>
 
       {/* Hidden text measurer for dynamic width */}
-      <span
-        ref={textMeasureRef}
-        className="invisible absolute -top-[9999px] left-0 pointer-events-none whitespace-nowrap text-[12px] font-normal tracking-tight"
-        aria-hidden
-      >
+      <span ref={textMeasureRef} className="invisible absolute -top-[9999px] left-0 pointer-events-none whitespace-nowrap text-[12.5px]" aria-hidden>
         {caption}
       </span>
 
@@ -739,7 +782,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
       {/* Island */}
       <div
         ref={islandRef}
-        className="group relative mx-auto border-x border-b border-line-strong bg-sunken shadow-[0_10px_34px_rgba(0,0,0,0.55),inset_0_-1px_0_color-mix(in_oklab,var(--accent)_22%,transparent)]"
+        className={`relative mx-auto bg-black ${standalone ? "" : "shadow-[0_10px_34px_rgba(0,0,0,0.5)]"}`}
         style={{
           width: size.w,
           height: size.h,
@@ -756,240 +799,179 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         }}
       >
         <div className="absolute inset-0 overflow-hidden" style={{ borderRadius: "inherit" }}>
-          {/* ── Compact ── */}
-          <div className={`view ${mode === "compact" ? "on" : ""}`}>
-            <div
-              className={`h-full flex items-center gap-2 pl-[44px] pr-2.5 transition-opacity duration-200 ${
-                isCapsule ? "opacity-0 pointer-events-none" : "opacity-100"
-              }`}
-            >
-              <p className="flex-1 min-w-0 truncate text-[12px] tracking-tight" style={{ color: "var(--dim)" }}>
-                {caption}
-              </p>
-              {topActivity && <CompactActivity activity={topActivity} orbState={orbState} accent={accent} />}
-              {failing.length > 0 && (
-                <span
-                  className="w-[6px] h-[6px] rounded-full bg-amber-400 shrink-0"
-                  title={`${failing.length} health issue${failing.length === 1 ? "" : "s"}`}
-                />
-              )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleClose();
-                }}
-                className="w-4 h-4 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/15 transition-all opacity-0 group-hover:opacity-100 shrink-0 text-[10px]"
-                title="Hide the notch"
+          {/* ── Him: he stands in the same place whether the notch is open or closed ── */}
+          <div className="absolute left-0 top-0 transition-opacity duration-200" style={{ width: COLUMN, height: CANVAS_H, opacity: butlerOut ? 0 : 1, pointerEvents: mode === "expanded" ? "auto" : "none" }}>
+            {isAlfred ? (
+              <ButlerMascot mood={mood} width={COLUMN} height={CANVAS_H} stand={stand} accent={accent} interactive={mode === "expanded"} asleep={mode === "hidden" || butlerOut} />
+            ) : (
+              <div
+                className="absolute left-0 top-0"
+                style={{ width: CORE, height: CORE, transform: `translate(${core.x - CORE / 2}px, ${core.y - CORE / 2}px) scale(${core.d / 0.92 / CORE})`, transition: `transform .55s ${SPRING}` }}
               >
-                <X size={11} weight="bold" />
-              </button>
+                <Core state={orbState} halted={halted} paused={paused} connected color={accent} compact asleep={mode === "hidden"} />
+              </div>
+            )}
+          </div>
+
+          {/* ── Compact ── */}
+          <div className={`view ${mode === "compact" ? "on" : ""}`} style={{ height: COMPACT_H }} role="status">
+            <div className={`flex h-full items-center pl-[50px] pr-4 ${resting ? "" : "gap-3"}`}>
+              <p className={`min-w-0 flex-1 truncate text-[12.5px] text-ink transition-opacity duration-200 ${resting ? "w-0 opacity-0" : ""}`}>{caption}</p>
+              <Sign activity={activity} thinking={orbState === "processing"} clock={activity === "meeting" ? clock(meetingElapsed) : clock(focusLeft)} />
             </div>
           </div>
 
-          {/* ── Expanded: overview ── */}
-          <div className={`view ${mode === "expanded" && view === "overview" ? "on" : ""}`}>
-            <div className="h-full flex flex-col gap-2 pl-[140px] pr-4 pt-3 pb-3.5">
-              <div className="flex items-center gap-2 h-5">
-                <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>{persona.display_name}</span>
-                <span className="text-[11.5px] first-letter:uppercase inline-block" style={{ color: accent }}>{mood === "talking" ? "speaking" : mood}</span>
-                <div className="ml-auto flex items-center gap-1.5">
-                  {sentryActive && <ShieldCheck size={13} weight="fill" className="text-ok" aria-label="Sentry is watching" />}
-                  {onTogglePause && (orbState === "speaking" || paused) && (
-                    <button
-                      className={`round ${paused ? "on" : ""}`}
-                      title={paused ? "Resume speaking" : "Pause speaking"}
-                      aria-label={paused ? "Resume speaking" : "Pause speaking"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onTogglePause();
-                      }}
-                    >
-                      {paused ? <Play size={10} weight="fill" /> : <Pause size={10} weight="fill" />}
-                    </button>
+          {/* ── Open ── */}
+          <div className={show("overview")}>
+            <div className="flex h-full flex-col gap-2.5 pb-3.5 pr-4 pt-3" style={{ paddingLeft: COLUMN }}>
+              <div className="flex min-h-[46px] flex-1 items-start gap-2">
+                <p className={`say min-w-0 flex-1 pt-0.5 ${long ? "long line-clamp-4" : "line-clamp-2"}`}>{line}</p>
+                <div className="flex shrink-0 items-center">
+                  {failing.length > 0 && (
+                    <Ico label={failing.length === 1 ? "One thing needs attention" : `${failing.length} things need attention`} onClick={() => setPage("health")} className="!text-warn">
+                      <Warning size={16} />
+                    </Ico>
                   )}
-                  {PERSONAS.map((p) => (
-                    <button
-                      key={p.id}
-                      title={p.label}
-                      onClick={() => onSwitchPersona(p.id)}
-                      className="w-3 h-3 rounded-full transition-transform hover:scale-125"
-                      style={{ background: p.col, boxShadow: persona.name === p.id ? `0 0 0 2px #000, 0 0 0 3.5px ${p.col}` : "none", opacity: persona.name === p.id ? 1 : 0.45 }}
-                    />
-                  ))}
-                  {trusted > 0 && (
-                    <button
-                      className="round ml-1 !w-auto px-2 text-[10px]"
-                      title={`${trusted} command(s) trusted with "Always". Click to forget them`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        post("/api/approval/forget", {}).then(() => setTrusted(0));
-                      }}
-                    >
-                      <LockOpen size={11} /> {trusted}
-                    </button>
+                  {onTogglePause && !halted && (orbState === "speaking" || paused) && (
+                    <Ico label={paused ? "Go on" : "Pause him"} on={paused} onClick={onTogglePause}>
+                      {paused ? <Play size={14} weight="fill" /> : <Pause size={14} weight="fill" />}
+                    </Ico>
                   )}
-                  <button
-                    className={`round ml-1 ${openOnHover ? "on" : ""}`}
-                    title={openOnHover ? "Opens on hover (click to require a click)" : "Opens on click (click to open on hover)"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleOpenOnHover();
-                    }}
-                  >
-                    <CursorClick size={12} weight={openOnHover ? "fill" : "regular"} />
-                  </button>
-                  {standalone && isAlfred && (
-                    <button
-                      className={`round ml-1 ${desktopButler ? "!border-amber-200/40" : "grayscale opacity-50"}`}
-                      title={
-                        desktopButler
-                          ? "The butler steps out onto the desktop for approvals and alerts (click to keep him in)"
-                          : "The butler stays in the notch (click to let him step out for approvals and alerts)"
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleDesktopButler();
-                      }}
-                    >
-                      <Person size={12} weight="fill" />
-                    </button>
+                  {onToggleHalt && (
+                    <Ico label={halted ? "Unmute" : "Mute"} on={halted} onClick={onToggleHalt}>
+                      {halted ? <SpeakerSlash size={16} weight="fill" /> : <SpeakerHigh size={16} />}
+                    </Ico>
                   )}
-                  <button
-                    className="round ml-1 hover:!text-rose-400 hover:!border-rose-400/40"
-                    title="Hide the notch"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleClose();
-                    }}
-                  >
-                    <X size={11} weight="bold" />
-                  </button>
-                  <button className="round ml-0.5" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
+                  <Ico label="Settings" onClick={() => setPage("settings")}>
+                    <GearSix size={16} />
+                  </Ico>
+                  {foldButton}
                 </div>
               </div>
 
-              {hasChips ? (
-                <>
-                  <p className="text-[12.5px] leading-[17px] truncate" style={{ color: "var(--ink)" }}>{caption}</p>
-                  <div className="flex items-center gap-1.5 h-[22px] -mt-0.5 overflow-hidden">
-                    {meeting?.active && (
-                      <span className="chip" title={meeting.title ? `Recording: ${meeting.title}` : "Meeting notes are recording"}>
-                        <span className="rec w-[7px] h-[7px] rounded-full bg-rose-500" />
-                        <span className="tabular-nums text-rose-200">{clock(meetingElapsed)}</span>
-                      </span>
-                    )}
-                    {focus?.active && (
-                      <span className="chip" title={`Focus: ${focus.phase}`}>
-                        <FocusRing frac={focusTotal.total ? 1 - focusLeft / focusTotal.total : 0} color={focus.phase === "focus" ? accent : "var(--ok)"} />
-                        <span className="tabular-nums" style={{ color: "var(--ink)" }}>{focusClock}</span>
-                      </span>
-                    )}
-                    {music?.playing && (
-                      <span className="chip min-w-0" title={`${music.song}, ${music.artist}`}>
-                        <MusicNote size={11} weight="fill" style={{ color: accent }} />
-                        <span className="truncate max-w-[130px]">{music.song}</span>
-                        {musicDur > 0 && (
-                          <>
-                            <ProgressLine frac={musicPos / musicDur} color={accent} width={46} />
-                            <span className="tabular-nums" style={{ color: "var(--dim3)" }}>{clock(musicPos / 1000)}</span>
-                          </>
+              {slots > 0 && (
+                <div className="flex gap-2">
+                  {music && (
+                    <div className="slot flex-[2_1_0%]">
+                      <Bars still={!music.playing} />
+                      <div className="min-w-0 flex-1 leading-tight">
+                        <p className="truncate text-[12.5px] text-ink">{music.song}</p>
+                        <p className="truncate text-[11.5px] text-ink-3">{music.artist}</p>
+                      </div>
+                      <div className="flex shrink-0">
+                        {slots < 3 && (
+                          <Ico label="Previous song" onClick={() => control("previous")}>
+                            <SkipBack size={14} weight="fill" />
+                          </Ico>
                         )}
-                      </span>
-                    )}
-                    {gitChanges > 0 && (
-                      <span className="chip" title={`${gitChanges} uncommitted change${gitChanges === 1 ? "" : "s"} in JARVIS`} style={{ fontFamily: '"Cascadia Mono", Consolas, monospace' }}>
-                        ± {gitChanges}
-                      </span>
-                    )}
-                    {failing.length > 0 && (
-                      <button
-                        className="chip !text-amber-200 !border-amber-300/40 ml-auto"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setHealthOpen(true);
-                        }}
-                      >
-                        <span className="w-[6px] h-[6px] rounded-full bg-amber-400" />
-                        {failing.length} issue{failing.length === 1 ? "" : "s"}
-                      </button>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <p className="text-[12.5px] leading-[17px] line-clamp-2 min-h-[34px]" style={{ color: "var(--ink)" }}>{caption}</p>
+                        <Ico label={music.playing ? "Pause the music" : "Play"} onClick={() => control(music.playing ? "pause" : "resume")} className="!text-ink">
+                          {music.playing ? <Pause size={15} weight="fill" /> : <Play size={15} weight="fill" />}
+                        </Ico>
+                        <Ico label="Next song" onClick={() => control("next")}>
+                          <SkipForward size={14} weight="fill" />
+                        </Ico>
+                      </div>
+                    </div>
+                  )}
+                  {focus?.active && <Slot top={clock(focusLeft)} under={focus.phase === "focus" ? "of focus left" : "of break left"} />}
+                  {meeting?.active && <Slot mark={<span className="rec" />} top={clock(meetingElapsed)} under={meeting.title || "Taking notes"} />}
+                  {coding && (
+                    <Slot
+                      mark={coding.state === "running" ? <Bars work /> : undefined}
+                      top={coding.name}
+                      under={coding.state === "running" ? "At work" : coding.state === "done" ? "Ready to see" : "Didn't work"}
+                    />
+                  )}
+                </div>
               )}
 
-              <form onSubmit={send} className="flex items-center gap-1.5">
+              <form onSubmit={send} className="relative">
                 <input
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder={`Ask ${persona.display_name}…`}
-                  className="flex-1 h-8 px-3.5 rounded-full outline-none text-[12.5px] placeholder:text-ink-3 focus:border-[color-mix(in_oklab,var(--accent)_55%,transparent)]"
-                  style={{ background: "var(--flat)", border: "1px solid var(--line-strong)", color: "var(--ink)" }}
+                  placeholder={sending ? "One moment…" : `Ask ${name} anything`}
+                  aria-label={`Ask ${name} anything`}
+                  tabIndex={mode === "expanded" ? 0 : -1}
+                  className="h-9 w-full rounded-full bg-surface-2 pl-4 pr-11 text-[13px] text-ink outline-none placeholder:text-ink-3"
                 />
-                <button type="submit" className="pill primary" style={{ height: 32 }} disabled={sending || !input.trim()}>
-                  {sending ? "…" : "Ask"}
+                <button type="submit" aria-label="Ask" className="btn primary absolute right-1 top-1 !h-7 !w-7 !p-0" disabled={sending || !input.trim()}>
+                  <ArrowUp size={14} weight="bold" />
                 </button>
               </form>
 
-              <div className="flex items-center gap-1 overflow-hidden">
-                <button
-                  type="button"
-                  className={`pill ${idleCapsule ? "on" : ""}`}
-                  onClick={toggleIdleCapsule}
-                  title={idleCapsule ? "Shrinks to a dot when nothing is happening (click to always show text)" : "Always shows text (click to shrink to a dot when nothing is happening)"}
-                >
-                  {idleCapsule ? <ArrowsInLineHorizontal size={13} /> : <ArrowsOutLineHorizontal size={13} />}
-                  {idleCapsule ? "Capsule" : "Fit text"}
+              <div className="flex gap-1.5">
+                <button className="btn" disabled={busy === "screen"} onClick={readScreen}>
+                  {busy === "screen" ? "Looking…" : "Read my screen"}
                 </button>
-                <button className="pill" onClick={() => quick("screen", () => screen("general"))}>
-                  <Monitor size={13} />
-                  {busy === "screen" ? "Looking…" : "Screen"}
+                <button className="btn" disabled={busy === "focus"} onClick={toggleFocus}>
+                  {focus?.active ? "End focus" : "Start focus"}
                 </button>
-                <button className="pill" onClick={() => quick("debug", () => screen("debug"))}>
-                  <Bug size={13} />
-                  {busy === "debug" ? "Reading…" : "Debug"}
-                </button>
-                <button className="pill" onClick={() => quick("ear", () => post("/api/acoustic/toggle", { enabled: !earOn }).then((r) => r.json()).then((d) => setEarOn(!!d.active)))}>
-                  {earOn ? <Ear size={13} weight="fill" /> : <EarSlash size={13} />}
-                  {earOn ? "Ear on" : "Ear"}
-                </button>
-                <button className="pill" onClick={() => quick("focus", () => post("/api/focus/toggle", { action: "toggle" }).then(() => fetch("/api/focus/status")).then((r) => r.json()).then(applyFocus))}>
-                  <Timer size={13} />
-                  {focus?.active ? focusClock : "Focus"}
-                </button>
-                <button className="pill" onClick={() => quick("debrief", () => post("/api/debrief/run", { speak: true }).then((r) => r.json()).then((d) => setReply(d.spoken_text ?? "Debrief delivered.")))}>
-                  <MoonStars size={13} />
-                  {busy === "debrief" ? "Preparing…" : "Debrief"}
+                <button className="btn" disabled={busy === "debrief"} onClick={debrief}>
+                  {busy === "debrief" ? "Preparing…" : "Sum up my day"}
                 </button>
               </div>
             </div>
           </div>
 
-          {/* ── Expanded: health issues ── */}
-          <div className={`view ${mode === "expanded" && view === "health" ? "on" : ""}`}>
-            <div className="h-full flex flex-col gap-2 pl-[140px] pr-4 pt-3 pb-3">
-              <div className="flex items-center gap-2 h-5">
-                <button className="round" title="Back" onClick={(e) => { e.stopPropagation(); setHealthOpen(false); }}><CaretLeft size={11} weight="bold" /></button>
-                <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>House checks</span>
-                <span className="text-[11.5px] text-amber-300">
-                  {failing.length} issue{failing.length === 1 ? "" : "s"}
-                </span>
-                <button className="round ml-auto" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
+          {/* ── Open: settings ── */}
+          <div className={show("settings")}>
+            <div className="flex h-full flex-col pb-3 pr-4 pt-3" style={{ paddingLeft: COLUMN }}>
+              <div className="mb-1 flex items-center">
+                <Ico label="Back" onClick={() => setPage("overview")} className="-ml-1.5">
+                  <CaretLeft size={14} weight="bold" />
+                </Ico>
+                <div className="ml-1 flex gap-0.5" role="group" aria-label="Who's on duty">
+                  {PERSONAS.map((p) => (
+                    <button key={p.id} className={`seg ${persona.name.toLowerCase() === p.id ? "on" : ""}`} aria-pressed={persona.name.toLowerCase() === p.id} onClick={() => onSwitchPersona(p.id)}>
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="ml-auto">{foldButton}</span>
               </div>
-              <ul className="flex-1 min-h-0 overflow-auto flex flex-col gap-1.5 pr-1">
+              <Toggle label="Open when I point at it" on={openOnHover} onClick={toggleOpenOnHover} />
+              {standalone && isAlfred && (
+                <Toggle
+                  label="Come and fetch me when something needs me"
+                  on={desktopButler}
+                  onClick={() => {
+                    if (!toggleDesktopButler()) window.pywebview?.api?.butler_home?.();
+                  }}
+                />
+              )}
+              <Toggle label="Listen for unusual sounds" on={earOn} onClick={toggleEar} />
+              <div className="mt-auto flex gap-1.5">
+                <button className="btn" onClick={handleClose}>
+                  {standalone ? "Keep him inside the app" : "Hide the notch"}
+                </button>
+                {trusted > 0 && (
+                  <button className="btn" onClick={() => quick("forget", () => post("/api/approval/forget", {}).then(() => setTrusted(0)))}>
+                    Ask me again about {trusted === 1 ? "1 command" : `${trusted} commands`}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* ── Open: what needs attention ── */}
+          <div className={show("health")}>
+            <div className="flex h-full flex-col gap-1.5 pb-3 pr-4 pt-3" style={{ paddingLeft: COLUMN }}>
+              <div className="flex items-center">
+                <Ico label="Back" onClick={() => setPage("overview")} className="-ml-1.5">
+                  <CaretLeft size={14} weight="bold" />
+                </Ico>
+                <p className="say ml-1 flex-1">{failing.length === 1 ? "One thing needs attention" : `${failing.length} things need attention`}</p>
+                {foldButton}
+              </div>
+              <ul className="min-h-0 flex-1 overflow-auto pr-1">
                 {failing.map((c) => (
-                  <li key={c.id} className="rounded-xl px-3 py-1.5" style={{ background: "var(--card)", border: "1px solid rgba(255,255,255,.08)" }}>
-                    <p className="text-[12px] leading-4 truncate">
-                      <span className="inline-block w-[6px] h-[6px] rounded-full bg-amber-400 mr-1.5 align-middle" />
-                      <span className="font-semibold" style={{ color: "var(--ink)" }}>{c.label}</span>
-                      {c.detail && <span style={{ color: "var(--dim)" }}>: {c.detail}</span>}
-                    </p>
-                    {c.fix && (
-                      <p className="text-[11px] leading-4 truncate pl-3" style={{ color: accent }} title={c.fix}>
-                        Fix: {c.fix}
-                      </p>
+                  <li key={c.id} className="py-1.5 text-[12.5px] leading-snug">
+                    <p className="text-ink">{c.label}</p>
+                    <p className="text-ink-2">{c.fix || c.detail}</p>
+                    {c.id === "calendar" && (
+                      <button className="btn mt-1.5" onClick={() => quick("sign-in", () => post("/api/calendar/sign-in", {}).then((r) => r.json()).then((d) => setReply(d.said)))}>
+                        Sign in to Google
+                      </button>
                     )}
                   </li>
                 ))}
@@ -997,172 +979,119 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
             </div>
           </div>
 
-          {/* ── Expanded: approval card ── */}
-          <div className={`view ${mode === "expanded" && view === "approval" ? "on" : ""}`}>
-            <div className="h-full flex flex-col justify-center gap-2.5 pl-[132px] pr-4 py-3.5">
-              <div className="flex items-center gap-2">
-                <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>May I proceed, {honorific}?</span>
-                <span className="ml-auto text-[10.5px] tabular-nums" style={{ color: approvalLeft <= 15 ? "#fca5a5" : "var(--dim3)" }}>{approvalLeft}s</span>
-                <button
-                  className="round hover:!text-rose-400 hover:!border-rose-400/40"
-                  title="Hide the notch"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleClose();
-                  }}
-                >
-                  <X size={11} weight="bold" />
-                </button>
-                <button className="round" title="Fold (Esc)" onClick={(e) => { e.stopPropagation(); fold(); }}><CaretUp size={11} weight="bold" /></button>
+          {/* ── Open: he asks before doing something ── */}
+          <div className={show("approval")}>
+            <div className="flex h-full flex-col gap-2.5 pb-4 pr-4 pt-3" style={{ paddingLeft: COLUMN }}>
+              <div className="flex items-start gap-2">
+                <p className="say line-clamp-2 min-w-0 flex-1 pt-0.5">{approval?.ask ? `May I ${approval.ask}, ${honorific}?` : `May I go ahead, ${honorific}?`}</p>
+                {foldButton}
               </div>
-              <code
-                className="block text-[11.5px] leading-4 rounded-xl px-3 py-2 max-h-[52px] overflow-auto break-all"
-                style={{ background: "var(--card)", border: "1px solid rgba(255,255,255,.08)", color: "#e4e6ea", fontFamily: '"Cascadia Mono", Consolas, monospace' }}
-              >
-                {approval?.summary}
-              </code>
-              <div className="flex gap-1.5">
-                <button className="pill primary flex-1 justify-center" disabled={!!busy} onClick={() => decide("confirm")}>
-                  {busy === "confirm" ? "Running…" : "Allow"}
+              {/* Always the exact call as well: the sentence above is a description of it */}
+              <code className="block min-h-0 flex-1 overflow-auto break-all rounded-[10px] bg-surface px-3 py-2 font-mono text-[11.5px] leading-4 text-ink-2">{approval?.summary}</code>
+              <div className="flex items-center gap-1.5">
+                <button className="btn primary min-w-24" disabled={!!busy} onClick={() => decide("confirm")}>
+                  {busy === "confirm" ? "Doing it…" : "Allow"}
                 </button>
-                {approval?.can_always && (
-                  <button
-                    className="pill justify-center"
-                    disabled={!!busy}
-                    title="Allow now and never ask again for this exact command"
-                    onClick={() => decide("always")}
-                  >
-                    {busy === "always" ? "Running…" : "Always"}
-                  </button>
-                )}
-                <button className="pill flex-1 justify-center" disabled={!!busy} onClick={() => decide("cancel")}>
+                <button className="btn min-w-20" disabled={!!busy} onClick={() => decide("cancel")}>
                   Deny
                 </button>
+                {approval?.can_always && (
+                  <button className="btn" disabled={!!busy} title="Allow now and never ask again for this exact command" onClick={() => decide("always")}>
+                    {busy === "always" ? "Doing it…" : "Always allow"}
+                  </button>
+                )}
+                <span className={`ml-auto text-[12px] tabular-nums ${approvalLeft <= 15 ? "text-danger" : "text-ink-3"}`}>{clock(approvalLeft)}</span>
               </div>
             </div>
           </div>
-        </div>
 
-        {/* Mood glow behind the butler (expanded only) */}
-        <div
-          aria-hidden
-          className="absolute rounded-full pointer-events-none"
-          style={{
-            left: spot.cx - glowSize / 2,
-            top: spot.cy - glowSize / 2,
-            width: glowSize,
-            height: glowSize,
-            background: `radial-gradient(circle, ${mood === "approval" ? "#f5a524" : accent}55 0%, transparent 62%)`,
-            filter: "blur(6px)",
-            opacity: mode === "expanded" ? 0.8 : 0,
-            transition: `opacity .4s ease-in-out, left .5s ${SPRING}, top .5s ${SPRING}, width .5s ${SPRING}, height .5s ${SPRING}`,
-          }}
-        />
-
-        {/* The butler: one canvas that springs between spots */}
-        <div
-          className="absolute left-0 top-0"
-          style={{
-            width: BOT_CANVAS,
-            height: BOT_CANVAS,
-            transformOrigin: "50% 50%",
-            transform: `translate(${spot.cx - BOT_CANVAS / 2}px, ${spot.cy - BOT_CANVAS / 2}px) scale(${botScale})`,
-            opacity: mode === "hidden" || butlerOut ? 0 : 1,
-            transition: `transform .55s ${SPRING}, opacity .25s ease`,
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {isAlfred ? (
-            <ButlerMascot mood={mood} size={BOT_CANVAS} accent={accent} interactive={mode !== "hidden"} onClick={() => mode === "compact" && setOpen(true)} />
-          ) : (
-            <button
-              type="button"
-              aria-label={`Open ${persona.display_name}`}
-              tabIndex={mode === "hidden" ? -1 : 0}
-              className="block h-full w-full rounded-full"
-              onClick={() => mode === "compact" && setOpen(true)}
-            >
-              <Core state={orbState} halted={false} paused={paused} connected color={accent} compact asleep={mode === "hidden"} />
-            </button>
-          )}
+          {/* ── The hem ── */}
+          <span
+            aria-hidden
+            className="absolute bottom-0 h-[2px] origin-left bg-accent"
+            style={{ left: size.r, right: size.r, opacity: hem > 0 ? 1 : 0, transform: `scaleX(${Math.min(1, hem)})`, transition: mode === "expanded" ? "transform 1s linear, opacity .3s" : "opacity .3s" }}
+          />
         </div>
       </div>
     </div>
   );
 };
 
-// A thin hand-inked progress line (Spotify)
-const ProgressLine: React.FC<{ frac: number; color: string; width: number }> = ({ frac, color, width }) => (
-  <svg width={width} height={6} viewBox={`0 0 ${width} 6`} className="shrink-0" aria-hidden>
-    <path d={`M1.5 3.2 Q ${width / 2} 2.4 ${width - 1.5} 3`} stroke="rgba(255,255,255,.18)" strokeWidth={2} strokeLinecap="round" fill="none" />
-    <path
-      d={`M1.5 3.2 Q ${width / 2} 2.4 ${width - 1.5} 3`}
-      stroke={color}
-      strokeWidth={2.2}
-      strokeLinecap="round"
-      fill="none"
-      pathLength={1}
-      strokeDasharray={`${Math.max(0.001, Math.min(1, frac))} 1`}
-    />
-  </svg>
+const Ico: React.FC<{ label: string; on?: boolean; className?: string; onClick: () => void; children: React.ReactNode }> = ({ label, on, className = "", onClick, children }) => (
+  <button type="button" className={`ico ${on ? "on" : ""} ${className}`} title={label} aria-label={label} onClick={onClick}>
+    {children}
+  </button>
 );
 
-// Focus-timer ring: fills as the phase runs down
-const FocusRing: React.FC<{ frac: number; color: string; size?: number }> = ({ frac, color, size = 13 }) => (
-  <svg width={size} height={size} viewBox="0 0 14 14" className="shrink-0 -rotate-90" aria-hidden>
-    <circle cx={7} cy={7} r={5.2} stroke="rgba(255,255,255,.16)" strokeWidth={2} fill="none" />
-    <circle
-      cx={7}
-      cy={7}
-      r={5.2}
-      stroke={color}
-      strokeWidth={2.2}
-      strokeLinecap="round"
-      fill="none"
-      pathLength={1}
-      strokeDasharray={`${Math.max(0.001, Math.min(1, frac))} 1`}
-    />
-  </svg>
+const Toggle: React.FC<{ label: string; on: boolean; onClick: () => void }> = ({ label, on, onClick }) => (
+  <button type="button" role="switch" aria-checked={on} className="row" onClick={onClick}>
+    {label}
+    <span className="sw" />
+  </button>
 );
 
-const CompactActivity: React.FC<{ activity: Activity; orbState: OrbState; accent: string }> = ({ activity, orbState, accent }) => {
-  switch (activity.kind) {
-    case "approval":
-      return <span className="text-[10.5px] font-semibold text-amber-300 shrink-0">Approve?</span>;
+const Slot: React.FC<{ mark?: React.ReactNode; top: string; under: string }> = ({ mark, top, under }) => (
+  <div className="slot flex-1">
+    {mark}
+    <div className="min-w-0 leading-tight">
+      <p className="truncate text-[12.5px] tabular-nums text-ink">{top}</p>
+      <p className="truncate text-[11.5px] text-ink-3">{under}</p>
+    </div>
+  </div>
+);
+
+/** Bars for sound, dots for work */
+const Bars: React.FC<{ still?: boolean; work?: boolean }> = ({ still, work }) => {
+  const ref = useRef<HTMLSpanElement>(null);
+  // Ten steps a second, not a CSS animation: that one kept a CPU core half busy for as long as a song played
+  useEffect(() => {
+    const bars = [...(ref.current?.children ?? [])] as HTMLElement[];
+    const calm = still || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const step = () => {
+      const t = calm ? 0 : performance.now() / 1000;
+      bars.forEach((b, i) => {
+        if (work) b.style.opacity = calm ? "1" : String(0.3 + 0.7 * Math.max(0, Math.sin(t * 5 - i)));
+        else b.style.transform = `scaleY(${calm ? 0.3 : 0.3 + 0.7 * Math.abs(Math.sin(t * 4 + i * 1.3) * Math.cos(t * 1.7 + i))})`;
+      });
+    };
+    step();
+    if (calm) return;
+    const id = window.setInterval(step, 100);
+    return () => window.clearInterval(id);
+  }, [still, work]);
+  return (
+    <span ref={ref} className={`bars ${work ? "work" : ""}`} aria-hidden>
+      {(work ? [0, 1, 2] : [0, 1, 2, 3]).map((i) => (
+        <i key={i} />
+      ))}
+    </span>
+  );
+};
+
+/** The one small sign of what is going on, at the right of the closed notch */
+const Sign: React.FC<{ activity: Activity | null; thinking: boolean; clock: string }> = ({ activity, thinking, clock }) => {
+  switch (activity) {
+    case "muted":
+      return <SpeakerSlash size={15} weight="fill" className="shrink-0 text-ink-2" />;
     case "voice":
-      if (orbState === "processing")
-        return <span className="w-3 h-3 rounded-full border-[1.5px] animate-spin shrink-0" style={{ borderColor: accent, borderTopColor: "transparent" }} />;
-      return (
-        <span className="eq flex items-center gap-[2.5px] shrink-0">
-          {[0, 1, 2, 3].map((i) => (
-            <i key={i} style={{ background: accent, opacity: orbState === "listening" ? 0.7 : 1, animationDelay: `${i * 0.13}s` }} />
-          ))}
-        </span>
-      );
+      return <Bars work={thinking} />;
+    case "music":
+      return <Bars />;
+    case "coding":
+      return <Bars work />;
     case "meeting":
       return (
-        <span className="flex items-center gap-1.5 shrink-0" title="Meeting notes are recording">
-          <span className="rec w-[7px] h-[7px] rounded-full bg-rose-500" />
-          <span className="text-[10.5px] tabular-nums text-rose-200">{clock(activity.elapsed)}</span>
+        <span className="flex shrink-0 items-center gap-1.5 text-[12px] tabular-nums text-ink">
+          <span className="rec" />
+          {clock}
         </span>
       );
     case "focus":
-      return (
-        <span className="flex items-center gap-1.5 shrink-0" title={`Focus: ${activity.phase}`}>
-          <FocusRing frac={activity.frac} color={activity.phase === "focus" ? accent : "var(--ok)"} />
-          <span className="text-[10.5px] tabular-nums" style={{ color: "var(--ink)" }}>{clock(activity.remaining)}</span>
-        </span>
-      );
-    case "music":
-      return <ProgressLine frac={activity.frac} color={accent} width={40} />;
+      return <span className="shrink-0 text-[12px] tabular-nums text-ink">{clock}</span>;
     case "sentry":
-      return <ShieldCheck size={13} weight="fill" className="shrink-0 text-ok" />;
-    case "git":
-      return (
-        <span className="text-[10.5px] shrink-0" style={{ color: "var(--dim)", fontFamily: '"Cascadia Mono", Consolas, monospace' }} title="Uncommitted changes in JARVIS">
-          ±{activity.changes}
-        </span>
-      );
+      return <ShieldCheck size={14} weight="fill" className="shrink-0 text-ok" />;
+    default:
+      return null;
   }
 };
 

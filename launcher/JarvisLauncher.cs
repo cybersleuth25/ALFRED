@@ -27,10 +27,14 @@ static class JarvisLauncher
         string mode = args.Length > 0 ? args[0] : "";
         if (mode == "--install" || mode == "--uninstall")
         {
+            // People search for him by name. An id of its own, or Windows takes the two for one and lists only the first
+            string alfred = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Alfred.lnk");
+            if (mode == "--install") Shortcut(alfred, exe, root, "JARVIS.Alfred", "Alfred, your butler");
+            else if (File.Exists(alfred)) File.Delete(alfred);
             foreach (var folder in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory })
             {
                 string link = Path.Combine(Environment.GetFolderPath(folder), "JARVIS.lnk");
-                if (mode == "--install") Shortcut(link, exe, root);
+                if (mode == "--install") Shortcut(link, exe, root, AppId, "JARVIS, your assistant");
                 else if (File.Exists(link)) File.Delete(link);
             }
             return 0;
@@ -57,16 +61,16 @@ static class JarvisLauncher
     }
 
     // The shortcut carries the same app id as the window, so pinning and grouping on the taskbar work
-    static void Shortcut(string path, string exe, string root)
+    static void Shortcut(string path, string exe, string root, string id, string description)
     {
         var link = (IShellLinkW)new ShellLink();
         link.SetPath(exe);
         link.SetWorkingDirectory(root);
-        link.SetDescription("JARVIS, your assistant");
+        link.SetDescription(description);
         link.SetIconLocation(exe, 0);
         var store = (IPropertyStore)link;
         var key = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
-        var value = new PropVariant { Type = 31, Pointer = Marshal.StringToCoTaskMemUni(AppId) };
+        var value = new PropVariant { Type = 31, Pointer = Marshal.StringToCoTaskMemUni(id) };
         store.SetValue(ref key, ref value);
         store.Commit();
         Marshal.FreeCoTaskMem(value.Pointer);

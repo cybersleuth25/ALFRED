@@ -34,16 +34,50 @@ SENTRY_DEACTIVATE = [
     'disable watchdog', 'turn off sentry', 'stop surveillance'
 ]
 
+import re as _re
+
+_FILLER = _re.compile(r"\b(?:alfred|jarvis|friday|please|now|just|ok|okay|alright|then|so|and|sir|man|bro|dude|yaar|for now|for tonight|for today|thanks|thank you|no|hey)\b", _re.IGNORECASE)
+
+
+def is_whole(text: str, phrases) -> bool:
+    """Is one of these phrases all that was said, politeness aside? "Remind me in ten minutes that I need to go to sleep" is a reminder, and "stop
+    seeing me" is not goodbye: found anywhere in a sentence, they put him to sleep or switched his ears off."""
+    def bare(t):
+        return " ".join(_FILLER.sub(" ", _re.sub(r"[^\w\s']", " ", (t or "").lower())).split())
+    said = bare(text)
+    return bool(said) and said in {bare(p) for p in phrases}
+
+
+MUTED = "Muted, {sir}. Say 'Alfred, wake up' when you want me."
+_RE_MUTE = _re.compile(r"\bmute (?:yourself|your ?self|urself|your (?:mic|microphone|ears?|voice))\b|\b(?:go|be|stay|get) (?:on )?mute\b|\bstop (?:listening|hearing)(?: to me)?\b|\b(?:don'?t|do not) (?:listen|hear)(?: to me)?\b|"
+                       r"\b(?:turn|switch) off your (?:mic|microphone|ears?|listening)\b|\b(?:turn|switch) your (?:mic|microphone|ears?) off\b")
+_RE_UNMUTE = _re.compile(r"\bun ?-?mute (?:yourself|your ?self|urself|your (?:mic|microphone))\b|^\W*un ?-?mute\W*$|\b(?:turn|switch) on your (?:mic|microphone|ears?)\b")
+_RE_ABOUT_MUTING = _re.compile(r"\b(?:when|whenever|if|why|how|didn'?t|did not|doesn'?t|isn'?t|not|never|still|told|after|even|can't|cannot|unless|remind|don't|do not)\b")
+
+
+def asks_for_quiet(text: str):
+    """True: mute yourself. False: unmute. None: neither. "When I say mute yourself it's not muting" is a complaint, not a request."""
+    said = (text or "").lower().replace("\u2019", "'")
+    if _RE_UNMUTE.search(said) and len(said.split()) <= 8:
+        return False
+    found = _RE_MUTE.search(said)
+    if not found or len(said.split()) > 12 or _RE_ABOUT_MUTING.search(_RE_MUTE.sub(" ", said)):
+        return None
+    return True
+
+
 STANDBY_PHRASES = [
     'go to sleep', 'standby', 'dismissed', 'rest now', 'sleep alfred',
     'sleep', 'stand down', 'dismiss', 'stand by', 'go to sleep alfred',
+    'stop', 'stop it', 'be quiet', 'quiet', 'shut up', 'enough', 'goodbye', 'bye', 'bye bye', 'alvida', 'band kar do', 'that is all', "that's all",
+    'go away', 'leave me alone', 'you can go', 'you may go', 'you can rest', 'you can sleep', 'go back to sleep',
     'so jao', 'so ja alfred', 'so ja jarvis', 'aaram karo', 'ruk jao', 'chup ho jao', 'chup raho'
 ]
 
 EXIT_PHRASES = [
     'shut yourself down', 'shut your self down', 'shut ur self down', 'turn yourself off',
     'exit completely', 'shut down the system', 'kill protocol', 'exit', 'quit',
-    'goodbye', 'stop', 'shutdown', 'band kar do', 'system band karo', 'alvida'
+    'shut down', 'shutdown', 'system band karo', 'close yourself', 'turn off completely'
 ]
 
 # Triggers for llm_engine.py CommandRouter fast matches

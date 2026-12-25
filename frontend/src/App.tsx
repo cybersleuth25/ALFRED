@@ -23,12 +23,14 @@ const loadPages = {
   focus: () => import('./components/panels/FocusPanel'),
   notes: () => import('./components/panels/MeetingNotetaker'),
   research: () => import('./components/panels/ResearchViewer'),
+  work: () => import('./components/panels/WorkPanel'),
 };
 const loadMarkdown = () => import('./ui/Markdown');
 const SentryDashboard = lazy(loadPages.sentry);
 const FocusPanel = lazy(loadPages.focus);
 const MeetingNotetaker = lazy(loadPages.notes);
 const ResearchViewer = lazy(loadPages.research);
+const WorkPanel = lazy(loadPages.work);
 const Markdown = lazy(loadMarkdown);
 
 interface ScreenAnalysis {
@@ -121,6 +123,26 @@ function Console() {
     setFactsOpen(true);
   }
 
+  // "Show me where you're working" opens the page; a job that starts opens it only if nothing else is being read
+  const [workSeen, setWorkSeen] = useState(a.coding);
+  if (a.coding.asked !== workSeen.asked || a.coding.started !== workSeen.started) {
+    const asked = a.coding.asked !== workSeen.asked;
+    setWorkSeen(a.coding);
+    if (asked || view === 'home') setView('work');
+  }
+  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    if (IS_ISLAND) return;
+    let gone = false;
+    fetch('/api/coding')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => !gone && d && setWorking((d.jobs ?? []).some((j: { state: string }) => j.state === 'running')))
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [a.coding.version, a.connected]);
+
   const [screenOpen, setScreenOpen] = useState(false);
   const [screenMode, setScreenMode] = useState<'general' | 'debug'>('general');
   const [screen, setScreen] = useState<ScreenAnalysis | null>(null);
@@ -199,7 +221,7 @@ function Console() {
     return () => window.clearTimeout(id);
   }, []);
 
-  // Keyboard: 1-5 switch views, "/" jumps to the composer
+  // Keyboard: 1-6 switch views, "/" jumps to the composer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -236,6 +258,7 @@ function Console() {
   const openHistory = useCallback(() => setHistoryOpen(true), []);
   const openPalette = useCallback(() => setPaletteOpen(true), []);
 
+  const notchHere = islandVisible && !a.notchOut;
   const island = (standalone: boolean) => (
     <DynamicIsland
       orbState={a.orbState}
@@ -245,10 +268,13 @@ function Console() {
       sentryActive={a.sentry?.active}
       approval={a.approval}
       alert={a.alert}
+      halted={a.halted}
+      onToggleHalt={a.toggleHalt}
       paused={a.paused}
       onTogglePause={a.togglePause}
       focusState={a.focus}
       meetingState={a.meeting}
+      codingVersion={a.coding.version}
       onApprovalExpire={a.dismissApproval}
       standalone={standalone}
       onClose={standalone ? closeIslandWindow : hideIsland}
@@ -282,7 +308,7 @@ function Console() {
 
   return (
     <div className="app-shell relative h-[100dvh] w-screen select-none overflow-hidden bg-bg text-ink">
-      {islandVisible && island(false)}
+      {notchHere && island(false)}
 
       <motion.div
         className="absolute inset-0"
@@ -293,7 +319,7 @@ function Console() {
         <div className="stage-bg absolute inset-0" aria-hidden />
 
         {/* One room. Home is the room itself; a page opens over it and the orb steps aside into the corner. */}
-        <Scene alfred={a} room={room} active={home} asking={!!a.approval && !islandVisible} onOpen={setView} />
+        <Scene alfred={a} room={room} active={home} asking={!!a.approval && !notchHere} onOpen={setView} />
 
         <motion.div
           className="pointer-events-none absolute left-0 top-0 will-change-transform"
@@ -328,7 +354,8 @@ function Console() {
             onToggleHalt={a.toggleHalt}
             onTogglePause={a.togglePause}
             onToggleIsland={toggleIsland}
-            onDetachIsland={() => fetch('/api/island/launch', { method: 'POST' }).catch(() => undefined)}
+            notchOut={a.notchOut}
+            onDetachIsland={() => fetch(a.notchOut ? '/api/island/close' : '/api/island/launch', { method: 'POST' }).catch(() => undefined)}
             onOpenNotes={() => setView('notes')}
           />
 
@@ -383,6 +410,7 @@ function Console() {
                         {view === 'focus' && <FocusPanel focusState={a.focus} />}
                         {view === 'notes' && <MeetingNotetaker personaColor={a.persona.color} />}
                         {view === 'research' && <ResearchViewer />}
+                        {view === 'work' && <WorkPanel version={a.coding.version} personaLabel={name} />}
                       </Suspense>
                     </motion.div>
                   </AnimatePresence>
@@ -395,7 +423,7 @@ function Console() {
         {/* A yes or no he is waiting for. The notch asks; with the notch hidden, this does, on every page. */}
         <div className="pointer-events-none absolute inset-x-0 bottom-[104px] z-30 mx-auto w-full max-w-[640px] px-6">
           <AnimatePresence>
-            {a.approval && !islandVisible && (
+            {a.approval && !notchHere && (
               <ApprovalCard
                 key={a.approval.id ?? `${a.approval.tool}:${a.approval.summary}`}
                 approval={a.approval}
@@ -412,9 +440,10 @@ function Console() {
           view={view}
           onView={setView}
           recording={a.meeting.active}
+          working={working}
           personaLabel={name}
           onSend={a.sendCommand}
-          suggestions={home && a.transcript.length === 0 && !(a.approval && !islandVisible) && !a.unreachable ? SUGGESTIONS : NO_SUGGESTIONS}
+          suggestions={home && a.transcript.length === 0 && !(a.approval && !notchHere) && !a.unreachable ? SUGGESTIONS : NO_SUGGESTIONS}
           onInspect={inspect}
           onDebrief={runDebrief}
           onHistory={openHistory}

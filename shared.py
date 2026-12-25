@@ -75,6 +75,10 @@ owner_seen_at = 0.0                 # when the camera last recognised the owner
 last_assistant_speech_time = 0.0
 last_speech_directed = True
 force_wake = False
+wake_command = ""               # what was said in the same breath as his name
+awaiting_first_command = False  # called by name, and nothing asked yet: what comes next is for him
+said_to_him = False             # the words being answered came with his name, or right after it
+heard_otherwise = []            # other readings of those words, when the transcriber wasn't sure of them
 alfred_awake = False
 awaiting_study_confirmation = False
 current_ai_mood = "calm"
@@ -144,12 +148,38 @@ def without_retries(client):
     return client
 
 
+_http = None
+
+
+def http_client():
+    """One connection pool for the ears and the brain. The SDK's own forgets a connection after five idle seconds,
+    less than the pause between two sentences, so transcribing and answering each dialled again: 0.35 s apiece.
+    Not kept for minutes: after the laptop has slept, a dead connection looks like a slow one."""
+    global _http
+    if _http is None:
+        import httpx
+        _http = groq.DefaultHttpxClient(limits=httpx.Limits(max_connections=100, max_keepalive_connections=10, keepalive_expiry=90))
+    return _http
+
+
+def dial_ahead():
+    """Open that connection while he is still saying "Sir?". Returns at once."""
+    def dial():
+        try:
+            http_client().get("https://api.groq.com/openai/v1/models", timeout=5,
+                              headers={"Authorization": f"Bearer {os.getenv('GROQ_API_KEY')}"})
+        except Exception:
+            pass
+    if remote_client is not None:
+        threading.Thread(target=dial, daemon=True, name="DialAhead").start()
+
+
 # Clients
 local_client = None
 remote_client = None
 try:
     if os.getenv("GROQ_API_KEY") and groq is not None:
-        remote_client = _BrainClient(groq.Groq(api_key=os.getenv("GROQ_API_KEY")))
+        remote_client = _BrainClient(groq.Groq(api_key=os.getenv("GROQ_API_KEY"), http_client=http_client()))
         local_client = remote_client
 except Exception as e:
     print(f"[System] Failed to initialize Groq client: {e}")
@@ -307,6 +337,32 @@ def push_context_state():
         "away_since": context_away_since,
         "dwell_seconds": context_dwell_seconds,
     }})
+
+def set_muted(muted: bool):
+    """
+    Muted: he says nothing, the camera is off, and nothing that is said is recorded or sent anywhere. All that is left is
+    the laptop's own check for "Alfred, wake up" (stt_engine.called_while_muted). The button and "mute yourself" both do this.
+    """
+    global alfred_halted, alfred_awake
+    if muted:
+        alfred_halted = True
+        alfred_awake = False
+        try:
+            import voice_engine
+            voice_engine.stop_speaking()
+        except Exception:
+            pass
+        push_pause_state(False)
+        push_caption("")
+    else:
+        alfred_halted = False
+    push_state("idle")
+    try:
+        event_queue.put_nowait({"type": "halted", "value": muted})
+    except Exception:
+        pass
+    print(f"[System] {'Muted' if muted else 'No longer muted'}.")
+
 
 def safe_speak(message: str, author: str = "Alfred") -> bool:
     """

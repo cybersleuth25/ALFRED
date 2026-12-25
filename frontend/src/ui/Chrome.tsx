@@ -87,6 +87,8 @@ interface TopBarProps {
   health: Health | null;
   meeting: MeetingStatus;
   islandVisible: boolean;
+  /** The notch is on the desktop; the one in here steps aside */
+  notchOut: boolean;
   onSwitchPersona: (id: string) => void;
   onToggleHalt: () => void;
   onTogglePause: () => void;
@@ -163,6 +165,14 @@ export function TopBar(p: TopBarProps) {
                   <div className="min-w-0">
                     <p className="text-[13px] text-ink">{c.label}</p>
                     {!c.ok && (c.fix || c.detail) && <p className="mt-0.5 text-[12px] leading-snug text-ink-3">{c.fix || c.detail}</p>}
+                    {!c.ok && c.id === 'calendar' && (
+                      <button
+                        onClick={() => { setMenu(null); fetch('/api/calendar/sign-in', { method: 'POST' }).catch(() => {}); }}
+                        className="press mt-1.5 rounded-full border border-line-strong px-3 py-1 text-[12px] text-ink hover:bg-surface"
+                      >
+                        Sign in to Google
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -170,10 +180,12 @@ export function TopBar(p: TopBarProps) {
             </div>
           </Popover>
         </div>
-        <IconButton label={p.islandVisible ? 'Hide the notch' : 'Show the notch'} onClick={p.onToggleIsland} active={p.islandVisible}>
-          <AppWindow size={19} />
-        </IconButton>
-        <IconButton label="Put the notch on the desktop" onClick={p.onDetachIsland}>
+        {!p.notchOut && (
+          <IconButton label={p.islandVisible ? 'Hide the notch' : 'Show the notch'} onClick={p.onToggleIsland} active={p.islandVisible}>
+            <AppWindow size={19} />
+          </IconButton>
+        )}
+        <IconButton label={p.notchOut ? 'Bring the notch back into the app' : 'Put the notch on the desktop'} onClick={p.onDetachIsland} active={p.notchOut}>
           <ArrowSquareOut size={19} />
         </IconButton>
         {(p.orbState === 'speaking' || p.paused) && !p.halted && (

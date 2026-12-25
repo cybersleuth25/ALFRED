@@ -1,13 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ButlerBot, type BotMood } from "../mascot/butlerBot";
+import { ButlerBot, type BotMood, type Stand } from "../mascot/butlerBot";
 
 interface ButlerMascotProps {
   mood: BotMood;
-  /** Canvas size in CSS px (the body is ~68% of this) */
-  size: number;
+  /** Canvas size in CSS px */
+  width: number;
+  height: number;
+  /** Where he stands on it and how big he is; he walks there when it changes. Left out, he fills the canvas. */
+  stand?: Stand;
   accent?: string;
   /** Hover / click / triple-click reactions */
   interactive?: boolean;
+  /** Nobody can see him: stop drawing */
+  asleep?: boolean;
   className?: string;
   style?: React.CSSProperties;
   onClick?: () => void;
@@ -15,24 +20,33 @@ interface ButlerMascotProps {
   bump?: number;
 }
 
-// Window-wide pointer so he watches you anywhere on the page
-const pointer = { x: -1, y: -1 };
+// Page-wide pointer so he watches you anywhere on it. The desktop windows are only as big as he is, so
+// desktop_island.py tells them where the pointer is on the rest of the screen.
+const pointer = { x: 0, y: 0, known: false };
+const pointAt = (x: number, y: number) => {
+  pointer.x = x;
+  pointer.y = y;
+  pointer.known = true;
+};
 if (typeof window !== "undefined") {
-  window.addEventListener("pointermove", (e) => {
-    pointer.x = e.clientX;
-    pointer.y = e.clientY;
-  }, { passive: true });
+  window.addEventListener("pointermove", (e) => pointAt(e.clientX, e.clientY), { passive: true });
+  (window as Window & { __alfredPointer?: typeof pointAt }).__alfredPointer = pointAt;
 }
 
-export const ButlerMascot: React.FC<ButlerMascotProps> = ({ mood, size, accent = "#d4a956", interactive = false, className = "", style, onClick, bump = 0 }) => {
+export const ButlerMascot: React.FC<ButlerMascotProps> = ({ mood, width, height, stand, accent = "#d4a956", interactive = false, asleep = false, className = "", style, onClick, bump = 0 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const live = useRef({ mood, accent, hovered: false, override: null as BotMood | null, overrideUntil: 0, clicks: [] as number[], hoverSince: 0, lastLove: 0 });
+  const live = useRef({ mood, accent, stand, interactive, asleep, asleepSince: 0, hovered: false, override: null as BotMood | null, overrideUntil: 0, clicks: [] as number[], hoverSince: 0, lastLove: 0 });
   const botRef = useRef<ButlerBot | null>(null);
+  const wake = useRef<() => void>(() => undefined);
 
   useEffect(() => {
-    live.current.mood = mood;
-    live.current.accent = accent;
-  }, [mood, accent]);
+    const L = live.current;
+    if (asleep && !L.asleep) L.asleepSince = performance.now();
+    if (!interactive) L.hovered = false;
+    const changed = L.mood !== mood || L.stand?.r !== stand?.r || L.stand?.y !== stand?.y || L.asleep !== asleep;
+    Object.assign(L, { mood, accent, stand, interactive, asleep });
+    if (changed) wake.current();
+  });
 
   useEffect(() => {
     if (bump) botRef.current?.squish(0.3);
@@ -44,14 +58,32 @@ export const ButlerMascot: React.FC<ButlerMascotProps> = ({ mood, size, accent =
     const bot = new ButlerBot();
     botRef.current = bot;
     const ctx = canvas.getContext("2d")!;
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)");
     let raf = 0;
+    let nap = 0;
     let last = performance.now();
+    // The notch is there all day, so he is drawn only as often as it shows: every frame while he moves about or is
+    // large, about twenty a second when small, and not at all while nobody can see him
+    const next = (wait: number) => {
+      if (wait < 17) raf = requestAnimationFrame(frame);
+      else nap = window.setTimeout(() => (raf = requestAnimationFrame(frame)), wait - 12);
+    };
+    wake.current = () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(nap);
+      raf = requestAnimationFrame(frame);
+    };
 
     const frame = (now: number) => {
-      raf = requestAnimationFrame(frame);
+      const L = live.current;
+      if (document.hidden || (L.asleep && now - L.asleepSince > 700)) {
+        last = now;
+        next(1000);
+        return;
+      }
+      next(bot.moving || L.hovered ? 0 : (L.stand?.r ?? 40) < 20 ? 50 : bot.busy ? 0 : 33);
       const dt = (now - last) / 1000;
       last = now;
-      if (document.hidden) return;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const cssW = canvas.clientWidth;
@@ -62,32 +94,37 @@ export const ButlerMascot: React.FC<ButlerMascotProps> = ({ mood, size, accent =
         canvas.height = Math.round(cssH * dpr);
       }
 
-      const L = live.current;
       const t = now / 1000;
       // Hovering patiently for ~1.9 s earns some love (at most every 6 s)
-      if (interactive && L.hovered && L.hoverSince && t - L.hoverSince > 1.9 && t - L.lastLove > 6 && !L.override) {
+      if (L.interactive && L.hovered && L.hoverSince && t - L.hoverSince > 1.9 && t - L.lastLove > 6 && !L.override) {
         L.override = "love";
         L.overrideUntil = t + 1.6;
         L.lastLove = t;
       }
       if (L.override && t > L.overrideUntil) L.override = null;
-      const effMood = L.override ?? L.mood;
 
       const rect = canvas.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const lookX = pointer.x < 0 ? 0 : Math.tanh((pointer.x - cx) / 260);
-      const lookY = pointer.y < 0 ? 0 : -Math.tanh((pointer.y - cy) / 200);
-
-      const input = { mood: effMood, lookX, lookY, hovered: L.hovered, accent: L.accent };
-      const rollYaw = bot.update(dt, input);
+      const headX = rect.left + (L.stand?.x ?? cssW / 2);
+      const headY = rect.top + (L.stand ? L.stand.y - 2.1 * L.stand.r : cssH * 0.35);
+      const input = {
+        mood: L.override ?? L.mood,
+        lookX: pointer.known ? Math.tanh((pointer.x - headX) / 260) : 0,
+        lookY: pointer.known ? -Math.tanh((pointer.y - headY) / 200) : 0,
+        hovered: L.hovered,
+        accent: L.accent,
+      };
+      bot.calm = still.matches;
+      bot.update(dt, input, L.stand);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
-      bot.draw(ctx, cssW, cssH, input, rollYaw);
+      bot.draw(ctx, cssW, cssH, input);
     };
     raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [interactive]);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(nap);
+    };
+  }, []);
 
   const handleEnter = () => {
     if (!interactive) return;
@@ -120,8 +157,9 @@ export const ButlerMascot: React.FC<ButlerMascotProps> = ({ mood, size, accent =
   return (
     <canvas
       ref={canvasRef}
+      aria-hidden
       className={className}
-      style={{ width: size, height: size, display: "block", cursor: interactive || onClick ? "pointer" : undefined, ...style }}
+      style={{ width, height, display: "block", cursor: interactive || onClick ? "pointer" : undefined, ...style }}
       onPointerEnter={handleEnter}
       onPointerLeave={handleLeave}
       onClick={handleClick}
@@ -143,7 +181,7 @@ type ButlerWindow = Window & {
 };
 const butlerWindow = () => window as ButlerWindow;
 
-const OUT_MOODS: Record<string, BotMood> = { approval: "approval", sentry: "listening", reminder: "talking" };
+const OUT_MOODS: Record<string, BotMood> = { approval: "approval", sentry: "reminder", reminder: "reminder" };
 
 /** The canvas as premultiplied, top-down BGRA in base64 — what UpdateLayeredWindow wants. */
 function canvasToBgra(canvas: HTMLCanvasElement): { data: string; w: number; h: number } | null {
@@ -169,7 +207,7 @@ export const DesktopButler: React.FC = () => {
   const [mood, setMood] = useState<BotMood>("idle");
   const [accent, setAccent] = useState("#d4a956");
   const [bump, setBump] = useState(0);
-  const [side, setSide] = useState(() => Math.min(window.innerWidth, window.innerHeight) || 96);
+  const [out, setOut] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const activeUntil = useRef(0); // only stream frames while he's out (or about to be)
 
@@ -180,23 +218,22 @@ export const DesktopButler: React.FC = () => {
       el.style.margin = "0";
       el.style.overflow = "hidden";
     }
-    const onResize = () => setSide(Math.min(window.innerWidth, window.innerHeight));
-    window.addEventListener("resize", onResize);
     const w = butlerWindow();
     w.__butler = {
       set: (reason, acc) => {
         activeUntil.current = Infinity;
         setMood(OUT_MOODS[reason] ?? "approval");
+        setOut(true);
         if (acc) setAccent(acc);
       },
       land: () => setBump((b) => b + 1),
       home: () => {
         activeUntil.current = performance.now() + 1500;
         setMood("idle");
+        setOut(false);
       },
     };
     return () => {
-      window.removeEventListener("resize", onResize);
       delete w.__butler;
     };
   }, []);
@@ -218,9 +255,13 @@ export const DesktopButler: React.FC = () => {
     return () => window.clearInterval(id);
   }, []);
 
+  // The window he is drawn in comes out a little smaller than asked for, so his size is his own
+  const side = 150;
+  // As small as in the notch when he leaves it and when he goes back in, full size while he's out
+  const stand = out ? { x: side / 2, y: side - 8, r: side / 3.55 } : { x: side / 2, y: side / 2 + 24, r: 11.6 };
   return (
     <div ref={wrapRef} style={{ width: side, height: side }}>
-      <ButlerMascot mood={mood} size={side} accent={accent} bump={bump} />
+      <ButlerMascot mood={mood} width={side} height={side} stand={stand} accent={accent} bump={bump} asleep={!out} />
     </div>
   );
 };

@@ -54,6 +54,8 @@ def on_playback(path, _now=None):
         m = dict(_marks)
         pause_ms = _pause_s * 1000
         _marks.clear()
+    if m["first_audio"] - m["listen_return"] > 30:
+        return  # nothing was said to that turn; this is a reminder, minutes later
 
     t0 = m["listen_return"]
     ms = lambda a, b: round((m[b] - m[a]) * 1000)  # noqa: E731

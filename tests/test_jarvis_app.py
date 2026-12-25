@@ -127,3 +127,29 @@ def test_shutdown_stops_everything_then_exits(web_app, monkeypatch):  # noqa: F8
     web_app._shut_down_everything()
     assert done == ["deadline", ("stop", 4), "exit"]
     assert ended == ["pythonw.exe"] and engine._running is False
+
+
+def test_starting_him_does_not_load_the_camera_models():
+    """They cost 6 to 10 seconds, and he has to be listening before that."""
+    out = subprocess.run([sys.executable, "-c", (
+        "import sys, vision_engine as v\n"
+        "assert not {'torch', 'ultralytics', 'mediapipe'} & set(sys.modules), 'loaded at import'\n"
+        "calls = []\n"
+        "v._load_uniface = v._load_hand_landmarker = lambda: None\n"
+        "v._load_yolo = lambda: calls.append(1)\n"
+        "v.load_models(); v.load_models(); assert calls == [1]\n"
+        "v.start_vision_daemon(); v._thread.join(5); assert not v.is_active()      # no model: off again, not stuck on\n")],
+        capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+
+
+@pytest.mark.parametrize("arguments, comes_forward", [([], True), (["--minimised"], False)])
+def test_windows_starting_him_twice_leaves_the_window_alone(app, monkeypatch, arguments, comes_forward):
+    import types
+    raised = []
+    monkeypatch.setattr(sys, "argv", ["jarvis_app.py", *arguments])
+    monkeypatch.setattr(app, "_open_window", lambda: 1)
+    monkeypatch.setattr(app, "_kernel32", types.SimpleNamespace(CreateMutexW=lambda *a: 1, WaitForSingleObject=lambda *a: 0x102))
+    monkeypatch.setattr(app, "_user32", types.SimpleNamespace(IsIconic=lambda h: 0, SetForegroundWindow=raised.append))
+    assert app._claim() is False
+    assert bool(raised) is comes_forward

@@ -426,6 +426,7 @@ def _vision_watcher_loop():
     model = None
     try:
         import vision_engine
+        vision_engine.load_models()
         if vision_engine.YOLO_AVAILABLE and vision_engine.yolo_model:
             model = vision_engine.yolo_model
             print("[Focus Mode] Reusing Vision Engine's YOLOv8 model.")

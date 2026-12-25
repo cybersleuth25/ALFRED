@@ -16,8 +16,9 @@ import re
 import sys
 import json
 import time
-import struct
-import pyaudio
+import threading
+
+import persona_engine
 import voice_engine
 import shared
 import aec_engine
@@ -97,26 +98,76 @@ def _get_groq_client():
         if api_key and not api_key.startswith("your_"):
             try:
                 import groq
-                _groq_client = groq.Groq(api_key=api_key)
+                # No silent retries: they waited out the rate limit, ten seconds and more, while you stood there
+                _groq_client = groq.Groq(api_key=api_key, max_retries=0, timeout=10, http_client=shared.http_client())
             except Exception as e:
                 print(f"[STT] Groq client initialization failed: {e}")
     return _groq_client
 
 
-from stt_guard import MIN_SPEECH_RMS, WHISPER_PROMPT, audio_rms as _audio_rms, is_whisper_hallucination
+from stt_guard import MIN_SPEECH_RMS, audio_rms as _audio_rms, is_whisper_hallucination
+from stt_guard import NO_SPEECH_PROB_MAX, VOCABULARY, names_in, only_repeats, whisper_prompt
 
 
-def _transcribe_with_groq(audio) -> str:
+last_groq_error = None      # why the last transcription gave "", if it wasn't simply silence
+
+
+# Groq's free allowance is counted per model (100 transcriptions a day for each on this account), so when
+# one runs out the other still has its own. A used-up model isn't asked again until it says so.
+_resting_until = {}
+
+
+def _groq_models() -> list:
+    # The full model first: on noisy Indian English it wrote "the weather in Mudigere" and "the INTAZAAM project in
+    # VS Code" where turbo wrote "the weather in mitigating" and "in Word to Store", in the same 0.3-0.4 s.
+    first = os.getenv("STT_MODEL", "whisper-large-v3")
+    models = dict.fromkeys((first, "whisper-large-v3", "whisper-large-v3-turbo"))
+    return [m for m in models if time.time() >= _resting_until.get(m, 0)]
+
+
+def _rest(model: str, error):
+    try:
+        wait = float(error.response.headers.get("retry-after"))
+    except Exception:
+        wait = 60.0
+    _resting_until[model] = time.time() + min(max(wait, 5.0), 900.0)
+    print(f"[STT] {model} has no allowance left for now; trying the next one.")
+
+
+UNSURE_LOGPROB = -0.55      # below this Whisper is guessing, and Google is asked what it makes of it
+
+
+def _second_reading(audio) -> str:
+    try:
+        text = recognizer.recognize_google(audio, language=os.getenv("STT_PRIMARY_LANGUAGE", "en-IN")).strip()
+        return "" if is_whisper_hallucination(text, []) else text
+    except Exception as e:
+        if not isinstance(e, sr.UnknownValueError):
+            print(f"[STT] No second reading: {type(e).__name__}")
+        return ""
+
+
+def _confidence(resp):
+    segments = getattr(resp, "segments", None) or (getattr(resp, "model_extra", None) or {}).get("segments") or []
+    values = [s.get("avg_logprob", 0.0) if isinstance(s, dict) else getattr(s, "avg_logprob", 0.0) for s in segments]
+    return segments, (sum(values) / len(values) if values else 0.0)
+
+
+def _transcribe_with_groq(audio, known_speech: bool = False, second_opinion: bool = True) -> str:
     """
-    Ultra-low latency multilingual transcription (<250ms) using Groq whisper-large-v3-turbo.
+    Transcription with Groq's Whisper (0.3-0.4 s).
     Supports English, Hindi, and Hinglish with extreme speed and acoustic precision.
     Silence, noise and Whisper hallucinations come back as "".
     """
+    global last_groq_error
+    last_groq_error = None
+    shared.heard_otherwise = []
     client = _get_groq_client()
     if not client:
+        last_groq_error = "no client"
         return ""
     rms = _audio_rms(audio)
-    if rms < MIN_SPEECH_RMS:
+    if rms < MIN_SPEECH_RMS and not known_speech:
         print(f"[STT] Too quiet to be speech (rms {rms:.0f}); skipped.")
         return ""
     try:
@@ -125,41 +176,69 @@ def _transcribe_with_groq(audio) -> str:
         bio = io.BytesIO(wav_bytes)
         bio.name = "speech.wav"
         
-        model_name = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
-        
         t0 = time.time()
-        resp = client.audio.transcriptions.create(
-            file=("speech.wav", bio.getvalue()),
-            model=model_name,
-            prompt=WHISPER_PROMPT,
-            temperature=0.0,
-            response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
-        )
+        reply = voice_engine.recently_spoken() if time.time() - voice_engine.get_last_spoken_time() < 180 else ""
+        hints = names_in(reply)
+
+        def ask(model):
+            return client.audio.transcriptions.create(
+                file=("speech.wav", bio.getvalue()),
+                model=model,
+                prompt=whisper_prompt(reply),
+                # Always told English. Hindi then comes out in Latin letters ("accha suno, aaj mera..."), which is what
+                # the commands expect; left to guess, it took unclear English for Greek, Korean and Indonesian.
+                language="en",
+                temperature=0.0,
+                response_format="verbose_json",  # per-segment no_speech_prob / avg_logprob
+            )
+
+        resp = None
+        for model_name in _groq_models():
+            try:
+                resp = ask(model_name)
+                break
+            except Exception as e:
+                if getattr(e, "status_code", None) != 429:
+                    raise
+                _rest(model_name, e)
+        if resp is None:
+            last_groq_error = "RateLimitError"
+            return ""
+        segments, confidence = _confidence(resp)
         text = (resp.text or "").strip()
-        segments = getattr(resp, "segments", None) or (getattr(resp, "model_extra", None) or {}).get("segments")
-        elapsed = round(time.time() - t0, 3)
         if not text:
             return ""
-        if is_whisper_hallucination(text, segments, rms):
+        silence = [s.get("no_speech_prob", 0.0) if isinstance(s, dict) else getattr(s, "no_speech_prob", 0.0) for s in segments]
+        nobody = bool(silence) and sum(silence) / len(silence) > NO_SPEECH_PROB_MAX
+        nonsense = is_whisper_hallucination(text, segments, rms) or (confidence < -0.4 and only_repeats(text, [*VOCABULARY, *hints]))
+        others = []
+        if second_opinion and not nobody and confidence < UNSURE_LOGPROB:
+            second = _second_reading(audio)
+            if second:
+                print(f"[STT] Unsure of '{text}' ({confidence:.2f}); Google heard '{second}'")
+                if nonsense:
+                    text, nonsense = second, False
+                elif second.lower() != text.lower().strip(".?! "):
+                    others = [second]           # the language model settles it, knowing what is being talked about
+        elapsed = round(time.time() - t0, 3)
+        if nonsense:
             print(f"[STT] Ignored likely Whisper hallucination: '{text}'")
             return ""
+        shared.heard_otherwise = others
         print(f"You (Groq {model_name}, {elapsed}s): {text}")
         return text
     except Exception as e:
         error_type = type(e).__name__
+        last_groq_error = error_type
         print(f"[STT Groq {error_type}]: {e}")
         return ""
 
 try:
     mic = sr.Microphone()
-    with mic as source:
-        print("[STT] Calibrating microphone for ambient noise...")
-        recognizer.adjust_for_ambient_noise(source, duration=0.8)
 except Exception as e:
     print(f"[STT Error] Microphone not found: {e}")
     mic = None
 
-_aec_mic = aec_engine.make_sr_source() if aec_engine.aec_enabled() else None
 
 # ── Wake Word Configuration ──
 WAKE_WORD = "alfred"
@@ -186,7 +265,9 @@ FOCUS_SYNONYMS = [
 
 # Audio config for Vosk
 VOSK_RATE = 16000
-VOSK_CHUNK = 4000  # ~250ms chunks at 16kHz
+VOSK_CHUNK = 1600  # 100 ms at 16 kHz
+ECHO_TAIL = 0.35   # seconds his voice lingers in the room (and in a Bluetooth link) after he stops
+_LEAD_IN = 0.5     # seconds before that which are kept too, if you were already talking
 
 
 def listen_for_wake_word() -> bool:
@@ -211,123 +292,304 @@ def listen_for_wake_word() -> bool:
     return _google_listen_for_wake(synonyms, prompt)
 
 
-def _vosk_listen_for_wake(synonyms: list, prompt: str) -> bool:
-    """Uses Vosk offline model for wake word detection. Very noise-resistant."""
-    pa = None
+# Asked to write down everything, the small offline model turns "Hey Jarvis" into "he died of it": it missed
+# 6 of 24 calls. Asked only which of these words it hears, it caught 86 of 87, soft and with noise. The ordinary
+# words are there so that other talk has somewhere to go; "[unk]" alone lets most of it pass for a name. Left out
+# on purpose: "has", "right", "often", "my", "no". "Has right" is what it makes of "Alfred" when it can.
+_NAMES = ("alfred", "jarvis", "friday")
+_NAME_GRAMMAR = json.dumps([*_NAMES, *(f"hey {n}" for n in _NAMES), "[unk]", *(
+    "a all already alright also and are at because but call can come did do for friend from get give go going good had half "
+    "harvest have he her here his house how i in is it just know later like long make me more never not now of off "
+    "offered on one or other our over people said see service she so some take than that the their them then "
+    "there they this time to travis very was we well were what when where who will with work would yes you your "
+    "hello okay yeah thanks bye wait nine night of course red past charge pass").split()])
+_NAME_HOLDS = 4             # tenths of a second the model must stay with the name; it changes its mind about other words
+_LOOK_BACK = 2.0            # seconds kept, so the name itself is in what gets transcribed
+_CHECKS_PER_MINUTE = 8      # most times a minute that a doubtful name is sent off to be checked
+
+_RE_NAME = re.compile(
+    r"\b(?:al+[fv]+r?[eiao]*r?[dt]|alford|elfred|alfie|j[ae]+r+[vw]i[sc]e?|javis|tarvis)\b"
+    r"|(?:^\W*|[.!?]\s+|\b(?:hey|hi|ok|okay|yo|suno|hello)[\s,]+)fri+day\b(?!\s+(?:is|was|will|night|morning|evening))"  # his name, not the day
+    r"|^\W*wake up\b"
+    r"|अल्फ्रेड|अलफ्रेड|एल्फ्रेड|जार्विस|जारविस|फ्राइडे", re.IGNORECASE)
+_EDGES = " \t\n,.!?;:-।"
+
+
+# "I need a Jarvis, but a butler": talking about one, not calling him
+_RE_NOT_CALLING = re.compile(r"\b(?:an?|the|my|your|his|her|our|this|that|like|about|named|called|of|than|with|and|or|is|was)\s+$", re.IGNORECASE)
+
+
+def _find_name(transcript: str):
+    return next((m for m in _RE_NAME.finditer(transcript) if not _RE_NOT_CALLING.search(transcript[:m.start()])), None)
+
+
+def after_name(transcript: str):
+    """The request that came with his name: what follows it, or what led up to it ("what's the time,
+    Alfred?"). "" if there was only the name, None if the name isn't in there."""
+    transcript = transcript or ""
+    match = _find_name(transcript)
+    if not match:
+        return None
+    rest = transcript[match.end():].lstrip(_EDGES).strip()
+    if persona_engine.is_about_him(transcript[match.end():]):
+        return transcript[match.start():].strip()       # "Alfred feels dumb": without the name it's about somebody else
+    before = transcript[:match.start()].strip(_EDGES)
+    return rest or (before if len(before.split()) >= 3 else "")
+
+
+def _is_authorized_voice(pcm: bytes) -> bool:
+    """With SPEAKER_VERIFICATION=true, only the enrolled voice (enroll_voice.py) may wake him."""
+    if os.getenv("SPEAKER_VERIFICATION", "false").lower() != "true" or not (_authorized_voice and _vosk_spk_model):
+        return True
+    rec = KaldiRecognizer(_vosk_model, VOSK_RATE)
+    rec.SetSpkModel(_vosk_spk_model)
+    rec.AcceptWaveform(pcm)
+    voice = json.loads(rec.FinalResult()).get("spk")
+    if not voice:
+        return True             # too short to tell
+    size = (sum(a * a for a in voice) * sum(b * b for b in _authorized_voice)) ** 0.5
+    similarity = sum(a * b for a, b in zip(voice, _authorized_voice)) / size if size else 0.0
+    print(f"\n[Speaker Verification] Sim: {similarity:.2f}")
+    if similarity >= 0.25:      # relaxed, so the user himself is never blocked
+        return True
+    print("[Wake word rejected] Unauthorized voice detected.")
+    voice_engine.speak("Unauthorized user detected. Ignoring command.")
+    return False
+
+
+_checked_at = []
+_whisper_checked_at = []
+
+
+def _may_ask_whisper(now: float) -> bool:
+    """At most 3 of these checks in ten minutes, so a noisy room can't use up the day's allowance."""
+    _whisper_checked_at[:] = [t for t in _whisper_checked_at if now - t < 600]
+    if len(_whisper_checked_at) >= 3:
+        return False
+    _whisper_checked_at.append(now)
+    return True
+
+
+class _Muted(Exception):
+    """The mute button was pressed while he was listening."""
+
+
+def _unless_muted(read):
+    def reading(*a, **kw):
+        if shared.alfred_halted:
+            raise _Muted
+        return read(*a, **kw)
+    return reading
+
+
+# "Unmute" is not a word the offline model knows; "un mute" is
+_BACK_GRAMMAR = json.dumps([*(p for n in _NAMES for p in (f"{n} wake up", f"wake up {n}", f"{n} un mute", f"un mute {n}", n)), "un mute your self", "mute your self", "wake up", "[unk]", *(
+    "a all already and are at because but call can come did do for from get give go good had he her here his how i in is it just know later like "
+    "listen long make me more never not now of off on one or other our out over people said see she so some take than that the their them then there they "
+    "this time to very was way we well went were what when where who will with work would yes you your hello okay yeah thanks bye wait music song love mute").split()])
+_RE_BACK = re.compile(rf"\b(?:{'|'.join(_NAMES)}) (?:wake up|un mute)\b|\b(?:wake up|un mute) (?:{'|'.join(_NAMES)})\b|\b[uo]n mute your self\b")
+
+
+def _is_called_back(read, seconds: float = 50.0) -> bool:
+    """Both must agree at the end of a short sentence: the model that knows only these words, and the one that writes down
+    everything. Alone, the first turned "I need to wake up early tomorrow", in some noise, into "Alfred, wake up"."""
+    rec, free = KaldiRecognizer(_vosk_model, VOSK_RATE, _BACK_GRAMMAR), KaldiRecognizer(_vosk_model, VOSK_RATE)
+    for _ in range(int(seconds * VOSK_RATE / VOSK_CHUNK)):
+        data = read(VOSK_CHUNK)
+        if not data:
+            return False
+        free.AcceptWaveform(data)
+        if not rec.AcceptWaveform(data):
+            continue
+        text = json.loads(rec.Result()).get("text", "").replace("[unk]", " ")
+        plainly = json.loads(free.FinalResult()).get("text", "")
+        free.Reset()
+        if _RE_BACK.search(text) and len(text.split()) <= 6 and len(plainly.split()) <= 6 and ("mute" in text or re.search(r"\bup\b|\bwake", plainly)):
+            return True
+    return False
+
+
+def called_while_muted() -> bool:
+    """
+    Muted, he waits here for "Alfred, wake up" and nothing else. The laptop itself listens for those words; nothing is
+    kept, transcribed or sent. False once the button has unmuted him, or after a while, to be called again.
+    """
+    if not (_vosk_available and _vosk_model):
+        time.sleep(0.3)
+        return False
     stream = None
     try:
-        if aec_engine.aec_enabled():
-            aec_engine.install_playback_hook()
-            stream = aec_engine.open_stream()  # shared, echo-cancelled 16 kHz mono
-        else:
-            pa = pyaudio.PyAudio()
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=VOSK_RATE,
-                input=True,
-                frames_per_buffer=VOSK_CHUNK,
-            )
+        stream = aec_engine.open_plain_stream()
+        if _is_called_back(_unless_unmuted(lambda n: stream.read(n, exception_on_overflow=False))):
+            print("[STT] Called back while muted.")
+            return True
+    except _Muted:
+        pass
+    except Exception as e:
+        print(f"[STT] While muted: {e}")
+        time.sleep(1)
+    finally:
+        if stream:
+            stream.close()
+    return False
 
-        rec = KaldiRecognizer(_vosk_model, VOSK_RATE)
-        if _vosk_spk_model:
-            rec.SetSpkModel(_vosk_spk_model)
-        rec.SetWords(False)  # We only need the text, not word-level timestamps
 
+def _unless_unmuted(read):
+    def reading(n):
+        if not shared.alfred_halted:
+            raise _Muted
+        return read(n)
+    return reading
+
+
+def _finish_wake(stream, heard: bytes, free_text: str, names=None) -> bool:
+    """
+    That sounded like his name. Let them finish, so that "Alfred, what's the weather?" works in one breath:
+    the request goes into shared.wake_command. False if it wasn't his name after all.
+
+    A name by itself is settled here, at once: the names-only model (`names`, still listening) got 51 of 51
+    right, while Whisper, given one lone word, wrote "Alfred." as "L3". With more words it is the reverse.
+    """
+    import speech_detector
+    shared.wake_command = ""
+    both_heard_it = any(re.search(rf"\b{n}\b", free_text) for n in _NAMES[:2])
+    detector = speech_detector.SpeechDetector()
+    spoken = [0]
+
+    name_text = [""]
+
+    def speech(window):
+        p = detector(window)
+        spoken[0] += p >= speech_detector.START
+        return p
+
+    @_unless_muted
+    def read(n):
+        data = stream.read(n, exception_on_overflow=False)
+        if names:
+            final = names.AcceptWaveform(data)
+            name_text[0] = json.loads(names.Result() if final else names.PartialResult()).get("text" if final else "partial", "") or name_text[0]
+        return data
+
+    global _name_level
+    size = speech_detector.WINDOW * 2
+    before = sum(detector(heard[i:i + size]) >= speech_detector.START for i in range(0, len(heard) - size + 1, size))
+    pcm = speech_detector.record_utterance(read, speech, start_timeout=0, pause=0.45, max_seconds=15, before=heard)
+    seconds = (before + spoken[0]) * speech_detector.WINDOW / VOSK_RATE
+    _name_level = _loudness(pcm)
+    if not _is_authorized_voice(pcm):
+        return False
+    if seconds < 1.0 and name_text[0].removeprefix("hey ") in _NAMES:
+        return True
+    now = time.time()
+    _checked_at[:] = [t for t in _checked_at if now - t < 60]
+    if len(_checked_at) >= _CHECKS_PER_MINUTE:
+        return both_heard_it
+    _checked_at.append(now)
+    audio = sr.AudioData(pcm, VOSK_RATE, 2)
+    if not both_heard_it:
+        # Doubtful, and in a room full of people often wrong. Google settles it: a hundred of these would
+        # use up the day's Whisper allowance, which is for what you actually ask.
+        doubtful = _transcribe_elsewhere(audio)
+        # Google making out nothing at all is not a "no": five times in one morning that is how he missed being
+        # called. It is rare enough to ask Whisper, below.
+        if (doubtful and after_name(doubtful) is None) or (not doubtful and not _may_ask_whisper(now)):
+            print(f"[Wake word rejected] That was '{doubtful}'")
+            return False
+    transcript = _transcribe_with_groq(audio, known_speech=True, second_opinion=seconds > 1.5)
+    if last_groq_error or (not both_heard_it and after_name(transcript) is None):
+        transcript = doubtful if not both_heard_it else _transcribe_elsewhere(audio)
+    rest = after_name(transcript)
+    if rest is None:
+        if not transcript:                          # can't check: go by the offline model alone
+            return both_heard_it
+        print(f"[Wake word rejected] That was '{transcript}'")
+        return False
+    shared.last_wake_phrase = _find_name(transcript).group(0).lower()      # which of his names; others may come up too
+    if len(rest.split()) >= 2:
+        shared.wake_command = rest
+    return True
+
+
+def _vosk_listen_for_wake(synonyms: list, prompt: str) -> bool:
+    """Waits for his name with the offline model; nothing leaves the laptop until something like it is heard."""
+    import collections
+    stream = None
+    focus = synonyms is FOCUS_SYNONYMS
+    try:
+        aec_engine.install_playback_hook()
+        stream = aec_engine.open_plain_stream()
+        free = KaldiRecognizer(_vosk_model, VOSK_RATE)
+        names = KaldiRecognizer(_vosk_model, VOSK_RATE, _NAME_GRAMMAR)
         print(f"\n{prompt} (Vosk offline - noise resistant)")
 
-        def cosine_similarity(v1, v2):
-            dot_product = sum(a * b for a, b in zip(v1, v2))
-            magnitude1 = sum(a * a for a in v1) ** 0.5
-            magnitude2 = sum(b * b for b in v2) ** 0.5
-            if magnitude1 * magnitude2 == 0: return 0
-            return dot_product / (magnitude1 * magnitude2)
+        recent = collections.deque(maxlen=int(_LOOK_BACK * VOSK_RATE / VOSK_CHUNK))
+        held = 0
 
-        # Listen in a loop — each iteration processes ~250ms of audio
-        # 200 iterations = ~50 seconds before recycling (prevents dead zones)
-        max_iterations = 200
-        for _ in range(max_iterations):
-            # Check for Facial Auto-Wake
+        def start_over():
+            nonlocal held
+            held = 0
+            recent.clear()
+            free.Reset()
+            names.Reset()
+
+        def hear(rec, data):
+            final = rec.AcceptWaveform(data)
+            return final, json.loads(rec.Result() if final else rec.PartialResult()).get("text" if final else "partial", "").lower().strip()
+
+        for _ in range(int(50 * VOSK_RATE / VOSK_CHUNK)):       # ~50 seconds, then start afresh
+            if shared.alfred_halted:
+                return False
             if getattr(shared, "force_wake", False):
                 shared.force_wake = False
-                print("\n[Auto-Wake Triggered by Facial Recognition]")
+                shared.wake_command = ""
+                print("\n[Awake without his name: recognised, or called back from mute]")
+                stream = _hand_over(stream)
                 return True
 
-            # Don't listen while Alfred is speaking or during echo reverb cooldown (prevents self-wake).
-            # The barge-in monitor owns the mic while he speaks; AEC lets the cooldown be short.
-            cooldown = 0.25 if aec_engine.is_cancelling() else 0.6
-            if voice_engine.is_speaking() or (time.time() - voice_engine.get_last_spoken_time() < cooldown):
-                time.sleep(0.1)
-                # Flush any mic buffer accumulated during speech so we don't process old speaker audio
-                try:
-                    avail = stream.get_read_available()
-                    if avail > 0:
-                        stream.read(avail, exception_on_overflow=False)
-                except Exception:
-                    pass
+            # Not while he is talking himself, nor until the sound of it has left the room
+            if voice_engine.is_speaking() or time.time() - voice_engine.get_last_spoken_time() < ECHO_TAIL:
+                time.sleep(0.05)
+                stream.flush()
+                start_over()
                 continue
 
             data = stream.read(VOSK_CHUNK, exception_on_overflow=False)
+            recent.append(data)
+            final, text = hear(free, data)
+            if final and text:
+                print(f"   (Vosk heard: '{text}')", end="\r")
+            if focus:
+                if any(word in text for word in synonyms) and not voice_engine.is_self_echo(text):
+                    shared.last_wake_phrase = text
+                    print(f"\n[Wake word detected!] (Vosk: '{text}')")
+                    return True
+                continue
 
-            # Feed audio to Vosk
-            if rec.AcceptWaveform(data):
-                result = json.loads(rec.Result())
-                text = result.get("text", "").lower().strip()
-                
-                if text:
-                    print(f"   (Vosk heard: '{text}')", end="\r")
-                    
-                    # Reject self-echo (e.g. Alfred saying his own name in greeting/status)
-                    if voice_engine.is_self_echo(text):
-                        continue
-
-                    # Check for wake word
-                    if any(word in text for word in synonyms):
-                        # Verify Speaker only if explicitly enabled via SPEAKER_VERIFICATION=true
-                        enable_spk = os.getenv("SPEAKER_VERIFICATION", "false").lower() == "true"
-                        if enable_spk and _authorized_voice and "spk" in result:
-                            sim = cosine_similarity(result["spk"], _authorized_voice)
-                            print(f"\n[Speaker Verification] Sim: {sim:.2f}")
-                            if sim < 0.25: # Relaxed threshold so legitimate user is never blocked
-                                print(f"[Wake word rejected] Unauthorized voice detected.")
-                                voice_engine.speak("Unauthorized user detected. Ignoring command.")
-                                # Don't return True, keep listening
-                                continue
-
-                        shared.last_wake_phrase = text
-                        print(f"\n[Wake word detected!] (Vosk: '{text}')")
+            name_final, name_text = hear(names, data)
+            named = any(n in name_text for n in _NAMES)
+            held = held + 1 if named else 0
+            if held >= _NAME_HOLDS or (named and name_final) or text.startswith("wake up"):
+                called = next((n for n in _NAMES if n in name_text), text)
+                if not voice_engine.is_self_echo(text or called):
+                    shared.last_wake_phrase = called
+                    if _finish_wake(stream, b"".join(recent), text, names):
+                        print(f"\n[Wake word detected!] ('{shared.last_wake_phrase}')")
+                        stream = _hand_over(stream)
                         return True
-                    
-            else:
-                # Partial result — check these too for faster response
-                partial = json.loads(rec.PartialResult())
-                partial_text = partial.get("partial", "").lower().strip()
-                if partial_text:
-                    if voice_engine.is_self_echo(partial_text):
-                        continue
-                    # Quick check on partial for faster wake detection
-                    if any(word in partial_text for word in synonyms):
-                        shared.last_wake_phrase = partial_text
-                        print(f"\n[Wake word detected!] (Vosk partial: '{partial_text}')")
-                        return True
-
+                start_over()
+            elif name_final:
+                held = 0
         return False
-
+    except _Muted:
+        return False
     except Exception as e:
         print(f"[STT] Vosk wake error: {e}")
+        time.sleep(0.5)
         return False
     finally:
         if stream:
-            try:
-                stream.stop_stream()
-                stream.close()
-            except Exception:
-                pass
-        if pa:
-            try:
-                pa.terminate()
-            except Exception:
-                pass
+            stream.close()
 
 
 def _google_listen_for_wake(synonyms: list, prompt: str) -> bool:
@@ -363,94 +625,144 @@ def _google_listen_for_wake(synonyms: list, prompt: str) -> bool:
     return False
 
 
+_ear = None             # stays open for the whole conversation: what is said while he is thinking isn't lost
+_ear_used_at = 0.0
+
+
+_name_level = 0.0       # how loudly his name was called
+
+
+def _hand_over(stream):
+    """The mic that heard his name becomes the conversation's, so nothing said after it falls in between."""
+    global _ear, _ear_used_at
+    close_ear()
+    _ear, _ear_used_at = stream, time.time()
+
+
+def _loudness(pcm: bytes) -> float:
+    import numpy as np
+    x = np.frombuffer(pcm[:len(pcm) // 2 * 2], np.int16).astype(np.float64)
+    return float(np.sqrt((x ** 2).mean())) if len(x) else 0.0
+
+
+def still_talking() -> bool:
+    """Whoever called him has gone on to say what they want, so a "Sir?" would only talk over it.
+    Someone further off, or the television, is quieter than the voice that called."""
+    import speech_detector
+    if not _ear or _ear.closed:
+        return False
+    heard, size = _ear.peek(), speech_detector.WINDOW * 2
+    detector = speech_detector.SpeechDetector()
+    voice = [w for w in (heard[i:i + size] for i in range(0, len(heard) - size + 1, size)) if detector(w) >= speech_detector.START]
+    return len(voice) >= 4 and _loudness(b"".join(voice)) >= _name_level * 0.5
+
+
+def _open_ear():
+    """
+    The conversation's mic, and the last moment before he could be listening (b"" if there is none).
+
+    It stays open while he speaks, so an answer that comes quickly is already in it. It is read from where his voice
+    has left the room; the half second before that has the end of his last word in it, and is only wanted if you
+    were already talking by then.
+    """
+    global _ear, _ear_used_at
+    if _ear is None or _ear.closed or not _ear._hub.alive:
+        _ear = aec_engine.open_plain_stream()
+        return _ear, b""
+    finished = voice_engine.get_last_spoken_time()
+    if finished <= _ear_used_at:
+        if time.time() - _ear_used_at > 6:
+            _ear.flush()
+        return _ear, b""
+    rate = aec_engine.RATE
+    wanted = round((time.time() - (finished + ECHO_TAIL - _LEAD_IN)) * rate)
+    missing = max(0, wanted - _ear.keep_last(wanted))
+    lead = round(_LEAD_IN * rate) - missing
+    return _ear, _ear.read(lead, exception_on_overflow=False) if lead > 0 else b""
+
+
+def without_his_last_words(text: str) -> str:
+    """You began over the end of his sentence, so it is in the recording too: "sir. Sign into my calendar"."""
+    his = re.findall(r"[^\W_]+", voice_engine.recently_spoken().lower())
+    said = list(re.finditer(r"[^\W_]+", text))
+    for n in (3, 2, 1):
+        if len(said) <= n or len(his) < n:
+            continue
+        first, *others = [m.group(0).lower() for m in said[:n]]
+        # his first word may be cut in half: "quire" of "require"
+        if others == his[len(his) - n + 1:] and (first == his[-n] or (len(first) >= 3 and his[-n].endswith(first))):
+            if len(said) - n >= 2 or his[-1] in ("sir", "boss"):
+                return text[said[n].start():]
+    return text
+
+
+def close_ear():
+    """End of the conversation."""
+    global _ear
+    if _ear:
+        _ear.close()
+        _ear = None
+
+
 def listen_for_command() -> str:
-    """
-    Listens for the actual user command AFTER the wake word is confirmed.
-    Uses Google STT for maximum transcription accuracy.
-    """
-    source_mic = _aec_mic or mic
-    if not source_mic:
-        return ""
-    if _aec_mic:
-        aec_engine.install_playback_hook()
-
-    # Wait for Alfred to finish speaking before listening (prevents self-echo
-    # from bleeding into the mic and miscalibrating the noise floor)
-    _wait_start = time.time()
-    while voice_engine.is_speaking():
-        time.sleep(0.1)
-        if time.time() - _wait_start > 10:  # Safety timeout
-            break
-    # Generous pause after speech ends to let audio reverb and hardware buffers drain completely
-    # (AEC removes the speaker tail itself, so a short pause is enough there).
-    time.sleep(0.2 if aec_engine.is_cancelling() else 0.5)
-
-    with source_mic as source:
+    """What the user says next, once he is awake. "" if nobody spoke or it couldn't be made out."""
+    global _ear_used_at
+    import speech_detector
+    aec_engine.install_playback_hook()
+    started = time.time()
+    while voice_engine.is_speaking() and time.time() - started < 10:
+        time.sleep(0.05)
+    try:
+        ear, lead_in = _open_ear()
         print("\n[Alfred is listening... (English & Hindi enabled)]")
-        # NOTE: Do NOT call adjust_for_ambient_noise here — it eats the first 500ms of user speech!
-        # Background dynamic_energy_threshold handles noise floor tracking automatically.
-        try:
-            audio = recognizer.listen(source, timeout=15, phrase_time_limit=25)
-        except sr.WaitTimeoutError:
-            print("[Alfred heard nothing...]")
-            return ""
-        latency_trace.start_turn(recognizer.pause_threshold)
+        pcm = speech_detector.record_utterance(
+            _unless_muted(lambda n: ear.read(n, exception_on_overflow=False)), speech_detector.SpeechDetector(),
+            lead_in=lead_in, start_timeout=15, pause=_PAUSE_SECONDS, give_up=voice_engine.is_speaking)
+        _ear_used_at = time.time()
+    except _Muted:
+        close_ear()
+        return ""
+    except Exception as e:
+        print(f"[STT] Listening failed: {e}")
+        close_ear()
+        time.sleep(0.5)
+        return ""
+    if pcm is None:
+        return ""
+    audio = sr.AudioData(pcm, 16000, 2)
+    latency_trace.start_turn(_PAUSE_SECONDS)
+    voice_engine.get_ready()
 
-        # ── Stage 1: Ultra-Fast Groq Whisper Turbo (<250ms) ──
-        groq_text = _transcribe_with_groq(audio)
-        if groq_text:
-            if voice_engine.is_self_echo(groq_text):
-                print(f"[STT] Ignored acoustic self-echo from speakers: '{groq_text}'")
-                return ""
-            return groq_text
+    text = _transcribe_with_groq(audio, known_speech=True)
+    if not text and last_groq_error:
+        text = _transcribe_elsewhere(audio)
+    if text and lead_in and pcm.startswith(lead_in):
+        text = without_his_last_words(text)
+    if text and voice_engine.is_self_echo(text):
+        print(f"[STT] Ignored acoustic self-echo from speakers: '{text}'")
+        return ""
+    return text
 
-        # ── Stage 2: Fallback to Google STT Dual-Pass (en-IN + hi-IN) ──
-        primary_lang = os.getenv("STT_PRIMARY_LANGUAGE", "en-IN")
-        secondary_lang = os.getenv("STT_SECONDARY_LANGUAGE", "hi-IN")
 
-        # Pass 1: Primary Indian English (covers Indian accents, Hinglish, loanwords, song titles)
-        try:
-            text = recognizer.recognize_google(audio, language=primary_lang)
-            if voice_engine.is_self_echo(text):
-                print(f"[STT] Ignored acoustic self-echo from speakers: '{text}'")
-                return ""
-            print(f"You (Voice [{primary_lang}]): {text}")
+def _transcribe_elsewhere(audio) -> str:
+    """Groq can't be reached: Google (Indian English, then Hindi), then the offline model."""
+    try:
+        for language in dict.fromkeys((os.getenv("STT_PRIMARY_LANGUAGE", "en-IN"), os.getenv("STT_SECONDARY_LANGUAGE", "hi-IN"))):
+            try:
+                text = recognizer.recognize_google(audio, language=language) if language else ""
+            except sr.UnknownValueError:
+                continue
+            if text:
+                print(f"You (Voice [{language}]): {text}")
+                return text
+        return ""
+    except Exception as e:
+        print(f"[STT Error] Google STT: {e}")
+    if _vosk_available and _vosk_model:
+        rec = KaldiRecognizer(_vosk_model, 16000)
+        rec.AcceptWaveform(audio.get_raw_data(convert_rate=16000, convert_width=2))
+        text = json.loads(rec.FinalResult()).get("text", "").strip()
+        if text:
+            print(f"You (Voice - Offline Fallback): {text}")
             return text
-        except sr.UnknownValueError:
-            # Pass 2: Fallback to Hindi if primary didn't match (handles native Hindi speech)
-            if secondary_lang and secondary_lang != primary_lang:
-                try:
-                    text = recognizer.recognize_google(audio, language=secondary_lang)
-                    if text:
-                        if voice_engine.is_self_echo(text):
-                            print(f"[STT] Ignored acoustic self-echo from speakers: '{text}'")
-                            return ""
-                        print(f"You (Voice [{secondary_lang}]): {text}")
-                        return text
-                except sr.UnknownValueError:
-                    pass
-                except Exception as e:
-                    print(f"[STT Secondary Error]: {e}")
-            print("[Alfred couldn't understand...]")
-            return ""
-        except sr.RequestError as e:
-            print(f"[STT Error] Google STT network error: {e}")
-            if _vosk_available and _vosk_model:
-                print("[STT] Falling back to offline Vosk transcription...")
-                try:
-                    raw_data = audio.get_raw_data(convert_rate=16000, convert_width=2)
-                    from vosk import KaldiRecognizer
-                    rec = KaldiRecognizer(_vosk_model, 16000)
-                    rec.AcceptWaveform(raw_data)
-                    result = json.loads(rec.Result())
-                    text = result.get("text", "").strip()
-                    if text:
-                        if voice_engine.is_self_echo(text):
-                            print(f"[STT] Ignored acoustic self-echo from speakers: '{text}'")
-                            return ""
-                        print(f"You (Voice - Offline Fallback): {text}")
-                        return text
-                except Exception as ex:
-                    print(f"[STT] Offline fallback failed: {ex}")
-            return ""
-
+    return ""
